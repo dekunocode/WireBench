@@ -1,0 +1,104 @@
+# WireBench
+
+[日本語](README.md) | [English](README.en.md) | 简体中文
+
+基于 **Rust + GPUI** 构建的 Windows 高速原生 **Serial / TCP / VISA** 通信监控与仪器测试工作台。
+
+在单个轻量级桌面应用中统一管理串口设备（COM 端口）、TCP 套接字以及 NI-VISA / Keysight IO Libraries 等仪器（SCPI / VISA），以最少的鼠标移动和键盘操作完成从命令发送到日志分析的整个流程。
+
+![WireBench Dark Theme](docs/images/wirebench-dark.png)
+
+<details>
+<summary>浅色主题（Light Theme）截图</summary>
+
+![WireBench Light Theme](docs/images/wirebench-light.png)
+
+</details>
+
+---
+
+## 主要功能
+
+### 1. Serial（串口通信）
+- 通过 Windows SetupAPI（`SetupDiGetClassDevsW`）自动检测 COM 端口号与友好设备名称（例如：`COM3 — Silicon Labs CP210x...`），并按编号顺序排序显示。
+- 支持配置波特率（`1200`–`921600` bps）、数据位（`5/6/7/8`）、校验位（`None/Odd/Even`）、停止位（`1/2`）和流控（`None` / `XON/XOFF` / `RTS/CTS`）。
+- 连接状态下支持实时切换 **DTR / RTS** 控制线（启用硬件流控时自动保护 RTS）。
+
+### 2. TCP 客户端
+- 通过主机名/IP 地址与端口号进行带超时的异步连接（不阻塞 UI 线程）。
+- 启用 `TCP_NODELAY` 实现低延迟收发，并配备后台接收循环。
+
+### 3. VISA（与版本无关的动态原生 DLL 加载器 + 内置模拟器）
+- **无需静态链接、与版本无关**：构建时不需要 VISA SDK 或 `.lib`；运行时通过 `libloading` 动态加载原生 `visa64.dll` 的 C API 符号（`viOpenDefaultRM` / `viFindRsrc` / `viOpen` / `viWrite` / `viRead` 等）。
+- **DLL 搜索优先级**：
+  1. 用户在 UI（`Select DLL...`）或配置中指定的自定义 DLL 路径
+  2. `%SYSTEMROOT%\System32\visa64.dll`（IVI Shared Components 标准位置）
+  3. Windows 注册表（`HKLM\SOFTWARE\IVI Foundation\VISA`、NI-VISA、Keysight / Agilent IO Libraries Suite）以及标准 IVI / 厂商路径（NI / Keysight / R&S 等）
+  4. 操作系统默认 DLL 搜索路径（`visa64.dll`）
+- **未安装驱动也能安全启动**：即使电脑未安装 VISA 驱动，也能无崩溃正常启动；可切换至内置的 **Mock VISA 模拟器（`Mock Sim`）**，测试 `*IDN?` / `*RST` / `*OPC?` / `SYST:ERR?` / `MEAS:VOLT:DC?` / `MEAS:CURR:DC?` 以及超时和错误响应。
+- **安全的仪器会话控制**：连接后不自动读取；支持在发送查询（`?`）后切换自动读取、手动 `Read`、通过 `*IDN? Check` 识别设备型号以及调整超时时间（`500`–`10000 ms`）。
+
+### 4. 顶部输入区 UI 与日志查看器
+- **顶部发送区布局**：将命令输入框、`TXT/HEX` 切换、`Send` / `Read`、SCPI 快捷预设（`*IDN?`, `*RST`, `SYST:ERR?`, `*CLS`, `MEAS:VOLT:DC?`）、控制码插入按钮（`[STX]`, `[ETX]`, `[CR]`, `[LF]`, `[0xFF]`）以及 TX 分隔符集中在顶部，大幅缩短从连接设置与模式切换开始的鼠标移动距离；日志紧随其下流畅滚动显示。
+- **键盘操作**：按 `Enter` 立即发送，`↑` / `↓` 调取发送历史（最多 100 条），在搜索框中按 `Esc` 清空。
+- **协议与显示功能**：
+  - 字符编码：`UTF-8` / `ASCII` / `Shift-JIS`
+  - 显示/发送模式：`Text` / `Hex`（支持混用 `[STX]`、`[0xFF]` 等控制码令牌发送）
+  - RX 分隔符：`None` / `Auto` / `CR` / `LF` / `CRLF`（支持拆包重组、超时刷新以及 `[CRLF]` 等分隔符标签显示）
+  - TX 分隔符：`None` / `CR` / `LF` / `CRLF`
+- **高速日志查看器**：虚拟滚动（`uniform_list`）+ O(1) 环形缓冲区（上限 2,000 行 / 16 MiB）、`RX` / `TX` / `SYS` / `ERR` 过滤、增量搜索、自动滚动、异步保存文件（`Save`）以及收发字节计数器（点击重置）。
+- **主题与配置持久化**：一键切换 Dark / Light 主题；连接设置及窗口位置/大小自动保存至 `%APPDATA%\WireBench\settings.json`。
+
+---
+
+## 运行环境
+
+- **操作系统**：Windows 10 / 11 (x64)
+- **连接 VISA 实机时**：需要 NI-VISA / Keysight IO Libraries Suite / R&S VISA 等提供的 64 位 `visa64.dll`（未安装时 Serial / TCP / Mock VISA 仍可正常运行）
+- **构建环境**：Rust 工具链（支持 Edition 2024，MSVC 目标 `x86_64-pc-windows-msvc`）以及 Windows SDK（资源编译器 `rc.exe`）
+
+---
+
+## 下载（Windows x64）
+
+可从 [Releases](https://github.com/dekunocode/WireBench/releases) 下载 `wirebench.exe` 直接运行（免安装单文件可执行程序）。
+
+---
+
+## 构建、测试与运行
+
+```powershell
+# 运行单元测试
+cargo test
+
+# 静态检查（零警告要求）
+cargo clippy --all-targets -- -D warnings
+
+# 发布构建（已嵌入图标和版本信息）
+cargo build --release
+
+# 运行
+.\target\release\wirebench.exe
+```
+
+---
+
+## 项目结构
+
+```text
+├── resources/            # Win32 应用图标与版本信息 (.rc / .ico)
+├── docs/images/          # README 截图 (Dark / Light)
+└── src/
+    ├── main.rs           # 应用启动、窗口恢复、退出时保存
+    ├── settings.rs       # JSON 配置读写与多显示器边界校验
+    ├── win32.rs          # Win32 HWND 提取（原生对话框父窗口联动）
+    ├── protocol/         # 分隔符重组、控制码/Hex 解析器、SCPI 判定、日志存储
+    ├── transport/        # Serial / TCP / VISA（动态 DLL 加载器与 Mock 后端）
+    └── ui/               # GPUI 主界面、自定义 TextInput、Dark/Light 主题
+```
+
+---
+
+## 许可证
+
+本项目基于 **MIT License** 开源 — Copyright (c) 2026 deku。详情请参阅 [LICENSE](LICENSE)。

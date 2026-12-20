@@ -1,5 +1,7 @@
 # WireBench
 
+日本語 | [English](README.en.md) | [简体中文](README.zh-CN.md)
+
 **Rust + GPUI** で構築された、Windows 向けの高速・ネイティブな **Serial / TCP / VISA** 通信モニター＆計測器テストワークベンチです。
 
 シリアル機器（COM ポート）、TCP ソケット、NI-VISA / Keysight IO Libraries などの計測器（SCPI / VISA）を単一の軽量デスクトップアプリで扱い、コマンド送信からログ解析までを最小限のマウス移動とキーボード操作で行えます。
