@@ -1,18 +1,20 @@
-use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use async_channel::{Receiver, Sender};
+use async_channel::Receiver;
 use gpui::{
     Context, Entity, FontWeight, Hsla, MouseButton, ScrollStrategy, SharedString, Subscription,
     Task, UniformListScrollHandle, Window, div, prelude::*, px, uniform_list,
 };
 
 use crate::protocol::{
-    LogCategory, LogEntry, ReceiveDelimiterMode, ReceiveFrameAssembler, TextEncoding, TxDelimiter,
-    ViewMode, is_scpi_query, parse_hex_bytes, parse_idn_display_name, parse_mixed_text, to_hex,
+    LogCategory, LogEntry, LogStore, ReceiveDelimiterMode, ReceiveFrameAssembler, TextEncoding,
+    TxDelimiter, ViewMode, is_scpi_query, parse_hex_bytes, parse_idn_display_name,
+    parse_mixed_text, to_hex,
 };
-use crate::settings::{AppSettings, StoredWindowBounds, save_settings};
+use crate::settings::{
+    AppSettings, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, StoredWindowBounds, save_settings,
+};
 use crate::transport::serial::{
     BAUD_RATES, DATA_BITS_OPTIONS, SerialConfig, SerialConnection, SerialFlowControl, SerialParity,
     SerialPortEntry, SerialStopBits, list_serial_ports,
@@ -26,8 +28,10 @@ use crate::ui::text_input::{TextInput, TextInputEvent};
 use crate::ui::theme::Theme;
 use crate::win32::{HwndHandle, extract_hwnd};
 
-const MAX_LOG_ENTRIES: usize = 2000;
 const MAX_HISTORY_ENTRIES: usize = 100;
+const TRANSPORT_CHANNEL_CAP: usize = 512;
+
+type VisaIoOutcome = Result<(usize, Option<Result<Vec<u8>, VisaError>>), VisaError>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveDropdown {
@@ -53,7 +57,10 @@ pub struct MainView {
 
     // Transport & VISA state
     connection: ActiveConnection,
+    connection_gen: u64,
+    is_connecting: bool,
     visa_backend: Arc<dyn VisaBackend>,
+    visa_backend_gen: u64,
     visa_status: VisaDllStatus,
     visa_resources: Vec<String>,
     visa_idn_name: Option<String>,
@@ -61,22 +68,16 @@ pub struct MainView {
     serial_ports: Vec<SerialPortEntry>,
 
     // Event pump & frame assembler
-    transport_tx: Sender<TransportEvent>,
     frame_assembler: ReceiveFrameAssembler,
     flush_generation: u64,
-    _pump_task: Task<()>,
+    pump_task: Option<Task<()>>,
 
     // Counters
     rx_bytes: u64,
     tx_bytes: u64,
 
     // Logs & filtering
-    all_logs: VecDeque<LogEntry>,
-    visible_indices: Vec<usize>,
-    filter_rx: bool,
-    filter_tx: bool,
-    filter_sys: bool,
-    filter_err: bool,
+    logs: LogStore,
     log_scroll: UniformListScrollHandle,
 
     // Inputs & history
@@ -165,7 +166,10 @@ impl MainView {
             &search_input,
             |this, _, ev: &TextInputEvent, cx| {
                 if matches!(ev, TextInputEvent::Changed) {
-                    this.rebuild_visible_logs(cx);
+                    let query = this.search_input.read(cx).text().to_string();
+                    this.logs.set_query(&query);
+                    this.scroll_log_to_bottom_if_auto();
+                    cx.notify();
                 } else if matches!(ev, TextInputEvent::Escape) {
                     this.search_input.update(cx, |inp, cx| inp.clear(cx));
                 }
@@ -208,9 +212,6 @@ impl MainView {
             },
         ));
 
-        let (transport_tx, transport_rx) = async_channel::unbounded();
-        let pump_task = Self::spawn_event_pump(transport_rx, cx);
-
         let visa_backend: Arc<dyn VisaBackend> = Arc::from(create_visa_backend(
             settings.visa_use_mock,
             &settings.visa_dll_path,
@@ -222,24 +223,21 @@ impl MainView {
             theme,
             main_hwnd,
             connection: ActiveConnection::None,
+            connection_gen: 0,
+            is_connecting: false,
             visa_backend,
+            visa_backend_gen: 0,
             visa_status,
             visa_resources: Vec::new(),
             visa_idn_name: None,
             visa_busy: false,
             serial_ports: Vec::new(),
-            transport_tx,
             frame_assembler: ReceiveFrameAssembler::default(),
             flush_generation: 0,
-            _pump_task: pump_task,
+            pump_task: None,
             rx_bytes: 0,
             tx_bytes: 0,
-            all_logs: VecDeque::with_capacity(MAX_LOG_ENTRIES),
-            visible_indices: Vec::new(),
-            filter_rx: true,
-            filter_tx: true,
-            filter_sys: true,
-            filter_err: true,
+            logs: LogStore::default(),
             log_scroll: UniformListScrollHandle::new(),
             tcp_host_input,
             tcp_port_input,
@@ -267,6 +265,7 @@ impl MainView {
 
     fn spawn_event_pump(
         rx: Receiver<TransportEvent>,
+        conn_gen: u64,
         cx: &mut Context<Self>,
     ) -> Task<()> {
         cx.spawn(async move |this, cx| {
@@ -279,9 +278,17 @@ impl MainView {
                     }
                 }
                 let ok = this.update(cx, |view, cx| {
+                    if view.connection_gen != conn_gen {
+                        return;
+                    }
                     for event in batch {
                         view.handle_transport_event(event, cx);
+                        if view.connection_gen != conn_gen {
+                            break;
+                        }
                     }
+                    view.scroll_log_to_bottom_if_auto();
+                    cx.notify();
                 });
                 if ok.is_err() {
                     break;
@@ -290,9 +297,31 @@ impl MainView {
         })
     }
 
+    fn close_active_connection(&mut self) {
+        self.connection_gen = self.connection_gen.wrapping_add(1);
+        self.is_connecting = false;
+        self.visa_busy = false;
+        // Drop the receiver task BEFORE closing Serial/TCP so any blocked send_blocking
+        // in the reader thread unblocks immediately instead of deadlocking join().
+        self.pump_task = None;
+        let prev = std::mem::replace(&mut self.connection, ActiveConnection::None);
+        if let ActiveConnection::Visa { session, .. } = prev {
+            // Drop VISA session off the UI thread so viClose cannot stall rendering.
+            let _ = std::thread::Builder::new()
+                .name("visa-close".into())
+                .spawn(move || {
+                    if let Ok(mut guard) = session.lock() {
+                        guard.take();
+                    }
+                });
+        }
+    }
+
     pub fn shutdown_and_save(&mut self, bounds: StoredWindowBounds) {
-        self.connection = ActiveConnection::None;
-        self.settings.window_bounds = Some(bounds);
+        self.close_active_connection();
+        if bounds.width >= MIN_WINDOW_WIDTH * 0.5 && bounds.height >= MIN_WINDOW_HEIGHT * 0.5 {
+            self.settings.window_bounds = Some(bounds);
+        }
         save_settings(&self.settings);
     }
 
@@ -300,7 +329,14 @@ impl MainView {
         !matches!(self.connection, ActiveConnection::None)
     }
 
+    fn is_session_locked(&self) -> bool {
+        self.is_connected() || self.is_connecting
+    }
+
     fn connection_label(&self) -> String {
+        if self.is_connecting {
+            return "Connecting...".into();
+        }
         match &self.connection {
             ActiveConnection::None => "Disconnected".into(),
             ActiveConnection::Serial(_) => format!(
@@ -319,22 +355,21 @@ impl MainView {
                 self.process_received_bytes(&bytes, cx);
             }
             TransportEvent::Error(msg) => {
-                self.append_log(LogCategory::Error, msg, cx);
+                self.push_log_no_notify(LogCategory::Error, msg);
             }
             TransportEvent::Disconnected(msg) => {
                 self.flush_pending_frame(cx);
-                self.connection = ActiveConnection::None;
+                self.close_active_connection();
                 self.visa_idn_name = None;
                 self.sync_input_disabled_states(cx);
-                self.append_log(LogCategory::System, msg, cx);
+                self.push_log_no_notify(LogCategory::System, msg);
             }
         }
-        cx.notify();
     }
 
     fn process_received_bytes(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
         if self.settings.view_mode == ViewMode::Hex {
-            self.append_log(LogCategory::Receive, to_hex(bytes), cx);
+            self.push_log_no_notify(LogCategory::Receive, to_hex(bytes));
             return;
         }
 
@@ -342,14 +377,13 @@ impl MainView {
         let frames = self.frame_assembler.append(bytes, mode);
         if self.frame_assembler.was_trimmed {
             self.frame_assembler.was_trimmed = false;
-            self.append_log(
+            self.push_log_no_notify(
                 LogCategory::Error,
                 "RX frame buffer exceeded 256 KiB; oldest bytes were trimmed.",
-                cx,
             );
         }
         for frame in frames {
-            self.emit_received_frame(&frame.payload, frame.delimiter_tag, cx);
+            self.emit_received_frame(&frame.payload, frame.delimiter_tag);
         }
 
         if self.frame_assembler.has_pending() && mode == ReceiveDelimiterMode::Auto {
@@ -375,88 +409,57 @@ impl MainView {
 
     fn flush_pending_frame(&mut self, cx: &mut Context<Self>) {
         if let Some(frame) = self.frame_assembler.flush_pending(self.settings.rx_delimiter) {
-            self.emit_received_frame(&frame.payload, frame.delimiter_tag, cx);
-        }
-    }
-
-    fn emit_received_frame(&mut self, payload: &[u8], tag: &str, cx: &mut Context<Self>) {
-        let mut text = self.settings.encoding.decode(payload);
-        if self.settings.show_delimiter_tags && !tag.is_empty() {
-            text.push_str(tag);
-        }
-        self.append_log(LogCategory::Receive, text, cx);
-    }
-
-    fn append_log(&mut self, category: LogCategory, message: impl Into<String>, cx: &mut Context<Self>) {
-        let entry = LogEntry::new(category, message);
-        let popped = self.all_logs.len() >= MAX_LOG_ENTRIES;
-        if popped {
-            self.all_logs.pop_front();
-        }
-        self.all_logs.push_back(entry);
-
-        if popped {
-            self.rebuild_visible_logs(cx);
-        } else {
-            let idx = self.all_logs.len() - 1;
-            let query = self.search_input.read(cx).text().to_ascii_lowercase();
-            if self.matches_filters(&self.all_logs[idx], &query) {
-                self.visible_indices.push(idx);
-                if self.settings.auto_scroll && !self.visible_indices.is_empty() {
-                    self.log_scroll.scroll_to_item(
-                        self.visible_indices.len() - 1,
-                        ScrollStrategy::Bottom,
-                    );
-                }
-            }
+            self.emit_received_frame(&frame.payload, frame.delimiter_tag);
+            self.scroll_log_to_bottom_if_auto();
             cx.notify();
         }
     }
 
-    fn matches_filters(&self, entry: &LogEntry, query_lower: &str) -> bool {
-        let cat_ok = match entry.category {
-            LogCategory::Receive => self.filter_rx,
-            LogCategory::Transmit => self.filter_tx,
-            LogCategory::System => self.filter_sys,
-            LogCategory::Error => self.filter_err,
-        };
-        if !cat_ok {
-            return false;
+    fn emit_received_frame(&mut self, payload: &[u8], tag: &str) {
+        let mut text = self.settings.encoding.decode(payload);
+        if self.settings.show_delimiter_tags && !tag.is_empty() {
+            text.push_str(tag);
         }
-        if query_lower.is_empty() {
-            return true;
-        }
-        entry.message.to_ascii_lowercase().contains(query_lower)
-            || entry.category.label().to_ascii_lowercase().contains(query_lower)
+        self.push_log_no_notify(LogCategory::Receive, text);
     }
 
-    fn rebuild_visible_logs(&mut self, cx: &mut Context<Self>) {
-        let query = self.search_input.read(cx).text().to_ascii_lowercase();
-        self.visible_indices.clear();
-        for (idx, entry) in self.all_logs.iter().enumerate() {
-            if self.matches_filters(entry, &query) {
-                self.visible_indices.push(idx);
-            }
-        }
-        if self.settings.auto_scroll && !self.visible_indices.is_empty() {
+    fn push_log_no_notify(&mut self, category: LogCategory, message: impl Into<String>) -> bool {
+        self.logs.push(LogEntry::new(category, message))
+    }
+
+    fn scroll_log_to_bottom_if_auto(&self) {
+        let len = self.logs.visible_len();
+        if self.settings.auto_scroll && len > 0 {
             self.log_scroll
-                .scroll_to_item(self.visible_indices.len() - 1, ScrollStrategy::Bottom);
+                .scroll_to_item(len - 1, ScrollStrategy::Bottom);
+        }
+    }
+
+    fn append_log(&mut self, category: LogCategory, message: impl Into<String>, cx: &mut Context<Self>) {
+        if self.push_log_no_notify(category, message) {
+            self.scroll_log_to_bottom_if_auto();
         }
         cx.notify();
     }
 
+    fn rebuild_visible_logs(&mut self, cx: &mut Context<Self>) {
+        self.logs.rebuild_visible();
+        self.scroll_log_to_bottom_if_auto();
+        cx.notify();
+    }
+
     fn sync_input_disabled_states(&self, cx: &mut Context<Self>) {
-        let connected = self.is_connected();
+        let locked = self.is_session_locked();
         self.tcp_host_input
-            .update(cx, |inp, cx| inp.set_disabled(connected, cx));
+            .update(cx, |inp, cx| inp.set_disabled(locked, cx));
         self.tcp_port_input
-            .update(cx, |inp, cx| inp.set_disabled(connected, cx));
+            .update(cx, |inp, cx| inp.set_disabled(locked, cx));
         self.visa_resource_input
-            .update(cx, |inp, cx| inp.set_disabled(connected, cx));
+            .update(cx, |inp, cx| inp.set_disabled(locked, cx));
     }
 
     fn set_mode(&mut self, mode: CommMode, cx: &mut Context<Self>) {
-        if self.is_connected() || self.settings.mode == mode {
+        if self.is_session_locked() || self.settings.mode == mode {
             return;
         }
         self.active_dropdown = None;
@@ -486,6 +489,10 @@ impl MainView {
     }
 
     fn set_view_mode(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
+        if self.settings.view_mode == mode {
+            return;
+        }
+        self.flush_pending_frame(cx);
         self.settings.view_mode = mode;
         let placeholder = if mode == ViewMode::Hex {
             "Hex bytes e.g. 02 41 03 0xFF (Enter to send)"
@@ -527,9 +534,11 @@ impl MainView {
     }
 
     fn reload_visa_backend(&mut self, cx: &mut Context<Self>) {
-        if self.is_connected() && self.settings.mode == CommMode::Visa {
-            self.disconnect(cx);
+        if self.is_session_locked() {
+            return;
         }
+        self.visa_backend_gen = self.visa_backend_gen.wrapping_add(1);
+        self.visa_busy = false;
         let use_mock = self.settings.visa_use_mock;
         let custom_path = self.settings.visa_dll_path.clone();
         self.visa_backend = Arc::from(create_visa_backend(use_mock, &custom_path));
@@ -547,7 +556,7 @@ impl MainView {
     }
 
     fn refresh_visa_resources(&mut self, cx: &mut Context<Self>) {
-        if self.visa_busy {
+        if self.visa_busy || self.is_session_locked() {
             return;
         }
         let backend = Arc::clone(&self.visa_backend);
@@ -557,6 +566,7 @@ impl MainView {
             return;
         }
 
+        let scan_gen = self.visa_backend_gen;
         self.visa_busy = true;
         cx.notify();
 
@@ -570,6 +580,9 @@ impl MainView {
         cx.spawn(async move |this, cx| {
             let res = rx.recv().await;
             let _ = this.update(cx, |view, cx| {
+                if view.visa_backend_gen != scan_gen {
+                    return;
+                }
                 view.visa_busy = false;
                 match res {
                     Ok(Ok(list)) => {
@@ -607,7 +620,7 @@ impl MainView {
     }
 
     fn browse_visa_dll(&mut self, cx: &mut Context<Self>) {
-        if self.is_dialog_open || self.is_connected() {
+        if self.is_dialog_open || self.is_session_locked() {
             return;
         }
         self.active_dropdown = None;
@@ -625,7 +638,9 @@ impl MainView {
             let picked = dialog.pick_file().await.map(|h| h.path().to_path_buf());
             let _ = this.update(cx, |view, cx| {
                 view.is_dialog_open = false;
-                if let Some(path) = picked {
+                if let Some(path) = picked
+                    && !view.is_session_locked()
+                {
                     view.settings.visa_dll_path = path.to_string_lossy().into_owned();
                     view.settings.visa_use_mock = false;
                     view.reload_visa_backend(cx);
@@ -644,13 +659,7 @@ impl MainView {
         self.is_dialog_open = true;
         cx.notify();
 
-        let snapshot: String = self
-            .visible_indices
-            .iter()
-            .filter_map(|&i| self.all_logs.get(i))
-            .map(LogEntry::to_display_line)
-            .collect::<Vec<_>>()
-            .join("\r\n");
+        let snapshot = self.logs.visible_lines_text();
 
         let default_name = format!(
             "wirebench_{}.log",
@@ -691,7 +700,7 @@ impl MainView {
     }
 
     fn toggle_connect(&mut self, cx: &mut Context<Self>) {
-        if self.is_connected() {
+        if self.is_connected() || self.is_connecting {
             self.disconnect(cx);
         } else {
             self.connect(cx);
@@ -699,11 +708,16 @@ impl MainView {
     }
 
     fn connect(&mut self, cx: &mut Context<Self>) {
+        if self.is_connected() || self.is_connecting || self.visa_busy {
+            return;
+        }
         self.active_dropdown = None;
         self.frame_assembler.clear();
         self.rx_bytes = 0;
         self.tx_bytes = 0;
         self.visa_idn_name = None;
+        self.connection_gen = self.connection_gen.wrapping_add(1);
+        let attempt_gen = self.connection_gen;
 
         match self.settings.mode {
             CommMode::Serial => {
@@ -717,8 +731,10 @@ impl MainView {
                     dtr_enable: self.settings.serial_dtr_enable,
                     rts_enable: self.settings.serial_rts_enable,
                 };
-                match SerialConnection::open(&cfg, self.transport_tx.clone()) {
+                let (tx_evt, rx_evt) = async_channel::bounded(TRANSPORT_CHANNEL_CAP);
+                match SerialConnection::open(&cfg, tx_evt) {
                     Ok(conn) => {
+                        self.pump_task = Some(Self::spawn_event_pump(rx_evt, attempt_gen, cx));
                         self.connection = ActiveConnection::Serial(conn);
                         self.sync_input_disabled_states(cx);
                         save_settings(&self.settings);
@@ -752,7 +768,10 @@ impl MainView {
                 };
                 self.settings.tcp_host = host.clone();
                 self.settings.tcp_port = port;
-                let tx_evt = self.transport_tx.clone();
+                self.is_connecting = true;
+                self.sync_input_disabled_states(cx);
+
+                let (tx_evt, rx_evt) = async_channel::bounded(TRANSPORT_CHANNEL_CAP);
                 let (res_tx, res_rx) = async_channel::bounded(1);
                 let _ = std::thread::Builder::new()
                     .name("tcp-connect".into())
@@ -772,9 +791,18 @@ impl MainView {
                 cx.spawn(async move |this, cx| {
                     let outcome = res_rx.recv().await;
                     let _ = this.update(cx, |view, cx| {
+                        if view.connection_gen != attempt_gen {
+                            // User cancelled or switched before connect finished; drop rx before conn.
+                            drop(rx_evt);
+                            drop(outcome);
+                            return;
+                        }
+                        view.is_connecting = false;
                         match outcome {
                             Ok(Ok(conn)) => {
                                 let ep = conn.endpoint().to_string();
+                                view.pump_task =
+                                    Some(Self::spawn_event_pump(rx_evt, attempt_gen, cx));
                                 view.connection = ActiveConnection::Tcp(conn);
                                 view.sync_input_disabled_states(cx);
                                 save_settings(&view.settings);
@@ -784,12 +812,18 @@ impl MainView {
                                     cx,
                                 );
                             }
-                            Ok(Err(err)) => view.append_log(LogCategory::Error, err, cx),
-                            Err(_) => view.append_log(
-                                LogCategory::Error,
-                                "TCP connect worker failed.",
-                                cx,
-                            ),
+                            Ok(Err(err)) => {
+                                view.sync_input_disabled_states(cx);
+                                view.append_log(LogCategory::Error, err, cx);
+                            }
+                            Err(_) => {
+                                view.sync_input_disabled_states(cx);
+                                view.append_log(
+                                    LogCategory::Error,
+                                    "TCP connect worker failed.",
+                                    cx,
+                                );
+                            }
                         }
                         cx.notify();
                     });
@@ -797,9 +831,6 @@ impl MainView {
                 .detach();
             }
             CommMode::Visa => {
-                if self.visa_busy {
-                    return;
-                }
                 let resource = self
                     .visa_resource_input
                     .read(cx)
@@ -810,7 +841,9 @@ impl MainView {
                 let timeout_ms = self.settings.visa_timeout_ms;
                 let backend = Arc::clone(&self.visa_backend);
 
+                self.is_connecting = true;
                 self.visa_busy = true;
+                self.sync_input_disabled_states(cx);
                 cx.notify();
 
                 let (res_tx, res_rx) = async_channel::bounded(1);
@@ -823,6 +856,15 @@ impl MainView {
                 cx.spawn(async move |this, cx| {
                     let outcome = res_rx.recv().await;
                     let _ = this.update(cx, |view, cx| {
+                        if view.connection_gen != attempt_gen {
+                            if let Ok(Ok(session)) = outcome {
+                                let _ = std::thread::Builder::new()
+                                    .name("visa-close".into())
+                                    .spawn(move || drop(session));
+                            }
+                            return;
+                        }
+                        view.is_connecting = false;
                         view.visa_busy = false;
                         match outcome {
                             Ok(Ok(session)) => {
@@ -843,9 +885,11 @@ impl MainView {
                                 );
                             }
                             Ok(Err(err)) => {
+                                view.sync_input_disabled_states(cx);
                                 view.append_log(LogCategory::Error, err.to_string(), cx);
                             }
                             Err(_) => {
+                                view.sync_input_disabled_states(cx);
                                 view.append_log(
                                     LogCategory::Error,
                                     "VISA open worker failed.",
@@ -863,12 +907,18 @@ impl MainView {
     }
 
     fn disconnect(&mut self, cx: &mut Context<Self>) {
+        let was_connecting = self.is_connecting && !self.is_connected();
         self.flush_pending_frame(cx);
         let label = self.connection_label();
-        self.connection = ActiveConnection::None;
+        self.close_active_connection();
         self.visa_idn_name = None;
         self.sync_input_disabled_states(cx);
-        self.append_log(LogCategory::System, format!("Disconnected ({label})"), cx);
+        let msg = if was_connecting {
+            "Connection attempt cancelled.".to_string()
+        } else {
+            format!("Disconnected ({label})")
+        };
+        self.append_log(LogCategory::System, msg, cx);
         cx.notify();
     }
 
@@ -930,15 +980,17 @@ impl MainView {
         if raw.is_empty() && self.settings.tx_delimiter == TxDelimiter::None {
             return;
         }
-        self.push_history(&raw);
-        self.composer_input.update(cx, |inp, cx| inp.clear(cx));
-        self.send_payload_string(&raw, false, cx);
+        if self.send_payload_string(&raw, false, cx) {
+            self.push_history(&raw);
+            self.composer_input.update(cx, |inp, cx| inp.clear(cx));
+        }
     }
 
     fn send_preset(&mut self, preset: &str, cx: &mut Context<Self>) {
         if self.is_connected() {
-            self.push_history(preset);
-            self.send_payload_string(preset, false, cx);
+            if self.send_payload_string(preset, false, cx) {
+                self.push_history(preset);
+            }
         } else {
             self.composer_input
                 .update(cx, |inp, cx| inp.set_text(preset.to_string(), cx));
@@ -946,56 +998,64 @@ impl MainView {
     }
 
     fn send_idn_check(&mut self, cx: &mut Context<Self>) {
-        if !matches!(self.connection, ActiveConnection::Visa { .. }) {
+        if !matches!(self.connection, ActiveConnection::Visa { .. }) || self.visa_busy {
             return;
         }
-        self.send_payload_string("*IDN?", true, cx);
+        let _ = self.send_payload_string("*IDN?", true, cx);
     }
 
-    fn send_payload_string(&mut self, raw: &str, is_idn_check: bool, cx: &mut Context<Self>) {
+    fn send_payload_string(&mut self, raw: &str, is_idn_check: bool, cx: &mut Context<Self>) -> bool {
         if !self.is_connected() {
             self.append_log(LogCategory::Error, "Not connected.", cx);
-            return;
+            return false;
         }
 
-        let (payload, display_tx, is_hex_send) = if self.settings.view_mode == ViewMode::Hex && !is_idn_check
-        {
-            match parse_hex_bytes(raw) {
-                Ok(bytes) if !bytes.is_empty() => {
-                    let hex_str = to_hex(&bytes);
-                    (bytes, hex_str, true)
+        let (payload, display_tx, is_hex_send) =
+            if self.settings.view_mode == ViewMode::Hex && !is_idn_check {
+                match parse_hex_bytes(raw) {
+                    Ok(bytes) if !bytes.is_empty() => {
+                        let hex_str = to_hex(&bytes);
+                        (bytes, hex_str, true)
+                    }
+                    Ok(_) => return false,
+                    Err(err) => {
+                        self.append_log(LogCategory::Error, err, cx);
+                        return false;
+                    }
                 }
-                Ok(_) => return,
-                Err(err) => {
-                    self.append_log(LogCategory::Error, err, cx);
-                    return;
+            } else {
+                let mut bytes = parse_mixed_text(raw, self.settings.encoding);
+                bytes.extend_from_slice(self.settings.tx_delimiter.bytes());
+                let mut disp = raw.to_string();
+                if self.settings.show_delimiter_tags {
+                    disp.push_str(self.settings.tx_delimiter.tag());
                 }
-            }
-        } else {
-            let mut bytes = parse_mixed_text(raw, self.settings.encoding);
-            bytes.extend_from_slice(self.settings.tx_delimiter.bytes());
-            let mut disp = raw.to_string();
-            if self.settings.show_delimiter_tags {
-                disp.push_str(self.settings.tx_delimiter.tag());
-            }
-            (bytes, disp, false)
-        };
+                (bytes, disp, false)
+            };
 
         match &self.connection {
-            ActiveConnection::None => {}
+            ActiveConnection::None => false,
             ActiveConnection::Serial(conn) => match conn.write(&payload) {
                 Ok(n) => {
                     self.tx_bytes = self.tx_bytes.saturating_add(n as u64);
                     self.append_log(LogCategory::Transmit, display_tx, cx);
+                    true
                 }
-                Err(e) => self.append_log(LogCategory::Error, e, cx),
+                Err(e) => {
+                    self.append_log(LogCategory::Error, e, cx);
+                    false
+                }
             },
             ActiveConnection::Tcp(conn) => match conn.write(&payload) {
                 Ok(n) => {
                     self.tx_bytes = self.tx_bytes.saturating_add(n as u64);
                     self.append_log(LogCategory::Transmit, display_tx, cx);
+                    true
                 }
-                Err(e) => self.append_log(LogCategory::Error, e, cx),
+                Err(e) => {
+                    self.append_log(LogCategory::Error, e, cx);
+                    false
+                }
             },
             ActiveConnection::Visa { session, .. } => {
                 if self.visa_busy {
@@ -1004,20 +1064,20 @@ impl MainView {
                         "VISA I/O is busy; wait for current operation to finish.",
                         cx,
                     );
-                    return;
+                    return false;
                 }
                 let read_after = is_idn_check
                     || (!is_hex_send && self.settings.visa_read_after_send && is_scpi_query(raw));
                 let session_arc = Arc::clone(session);
+                let op_gen = self.connection_gen;
                 self.visa_busy = true;
                 cx.notify();
 
                 let (res_tx, res_rx) = async_channel::bounded(1);
-                let payload_len = payload.len();
                 let _ = std::thread::Builder::new()
                     .name("visa-io".into())
                     .spawn(move || {
-                        let outcome = (|| -> Result<(usize, Option<Result<Vec<u8>, VisaError>>), VisaError> {
+                        let outcome = (|| -> VisaIoOutcome {
                             let mut guard = session_arc
                                 .lock()
                                 .map_err(|_| VisaError::Io("VISA session lock poisoned".into()))?;
@@ -1026,7 +1086,7 @@ impl MainView {
                             };
                             let written = sess.write(&payload)?;
                             let read_res = if read_after { Some(sess.read()) } else { None };
-                            Ok((written.max(payload_len), read_res))
+                            Ok((written, read_res))
                         })();
                         let _ = res_tx.send_blocking(outcome);
                     });
@@ -1034,6 +1094,9 @@ impl MainView {
                 cx.spawn(async move |this, cx| {
                     let res = res_rx.recv().await;
                     let _ = this.update(cx, |view, cx| {
+                        if view.connection_gen != op_gen {
+                            return;
+                        }
                         view.visa_busy = false;
                         match res {
                             Ok(Ok((written, read_opt))) => {
@@ -1058,6 +1121,7 @@ impl MainView {
                     });
                 })
                 .detach();
+                true
             }
         }
     }
@@ -1070,6 +1134,7 @@ impl MainView {
             return;
         }
         let session_arc = Arc::clone(session);
+        let op_gen = self.connection_gen;
         self.visa_busy = true;
         cx.notify();
 
@@ -1090,6 +1155,9 @@ impl MainView {
         cx.spawn(async move |this, cx| {
             let res = res_rx.recv().await;
             let _ = this.update(cx, |view, cx| {
+                if view.connection_gen != op_gen {
+                    return;
+                }
                 view.visa_busy = false;
                 match res {
                     Ok(read_res) => view.handle_visa_read_result(read_res, false, cx),
@@ -1118,16 +1186,17 @@ impl MainView {
                     let decoded = self.settings.encoding.decode(&bytes);
                     if let Some(name) = parse_idn_display_name(&decoded) {
                         self.visa_idn_name = Some(name.clone());
-                        self.append_log(
+                        self.push_log_no_notify(
                             LogCategory::System,
                             format!("Instrument identified: {name}"),
-                            cx,
                         );
                     }
                 }
                 self.process_received_bytes(&bytes, cx);
                 // VISA responses are complete messages, so flush any trailing bytes immediately.
                 self.flush_pending_frame(cx);
+                self.scroll_log_to_bottom_if_auto();
+                cx.notify();
             }
             Err(VisaError::Timeout) => {
                 // Timeout is non-fatal for VISA: keep the session open.
@@ -1144,26 +1213,55 @@ impl MainView {
     }
 
     fn set_visa_timeout(&mut self, timeout_ms: u32, cx: &mut Context<Self>) {
-        self.settings.visa_timeout_ms = timeout_ms;
-        let err_msg = if let ActiveConnection::Visa { session, .. } = &self.connection {
-            session
-                .lock()
-                .ok()
-                .and_then(|mut guard| guard.as_mut().and_then(|s| s.set_timeout_ms(timeout_ms).err()))
-                .map(|e| e.to_string())
-        } else {
-            None
-        };
-        if let Some(msg) = err_msg {
-            self.append_log(LogCategory::Error, msg, cx);
+        if self.visa_busy || self.is_connecting {
+            return;
         }
+        self.settings.visa_timeout_ms = timeout_ms;
         save_settings(&self.settings);
+
+        if let ActiveConnection::Visa { session, .. } = &self.connection {
+            let session_arc = Arc::clone(session);
+            let op_gen = self.connection_gen;
+            self.visa_busy = true;
+            cx.notify();
+
+            let (res_tx, res_rx) = async_channel::bounded(1);
+            let _ = std::thread::Builder::new()
+                .name("visa-timeout".into())
+                .spawn(move || {
+                    let outcome = match session_arc.lock() {
+                        Ok(mut guard) => match guard.as_mut() {
+                            Some(sess) => sess.set_timeout_ms(timeout_ms),
+                            None => Ok(()),
+                        },
+                        Err(_) => Err(VisaError::Io("VISA session lock poisoned".into())),
+                    };
+                    let _ = res_tx.send_blocking(outcome);
+                });
+
+            cx.spawn(async move |this, cx| {
+                let res = res_rx.recv().await;
+                let _ = this.update(cx, |view, cx| {
+                    if view.connection_gen != op_gen {
+                        return;
+                    }
+                    view.visa_busy = false;
+                    if let Ok(Err(err)) = res {
+                        view.append_log(LogCategory::Error, err.to_string(), cx);
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
         cx.notify();
     }
 
     fn render_top_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let connected = self.is_connected();
+        let locked = self.is_session_locked();
 
         div()
             .w_full()
@@ -1229,12 +1327,12 @@ impl MainView {
                             .bg(if active { t.accent } else { gpui::transparent_black() })
                             .text_color(if active {
                                 t.accent_text
-                            } else if connected {
+                            } else if locked {
                                 t.text_muted
                             } else {
                                 t.text_secondary
                             })
-                            .when(!connected && !active, |el| {
+                            .when(!locked && !active, |el| {
                                 el.cursor_pointer().hover(move |s| s.bg(t.card_hover))
                             })
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -1336,11 +1434,14 @@ impl MainView {
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let connected = self.is_connected();
+        let connecting = self.is_connecting;
+        let active_or_connecting = connected || connecting;
 
         let connect_btn = div()
             .id("connect-toggle-btn")
             .w_full()
             .h(px(34.0))
+            .flex_shrink_0()
             .rounded(px(6.0))
             .flex()
             .items_center()
@@ -1348,20 +1449,20 @@ impl MainView {
             .text_size(px(12.5))
             .font_weight(FontWeight::SEMIBOLD)
             .cursor_pointer()
-            .bg(if connected { t.danger_bg } else { t.accent })
+            .bg(if active_or_connecting { t.danger_bg } else { t.accent })
             .border_1()
-            .border_color(if connected { t.danger } else { t.accent })
-            .text_color(if connected { t.danger } else { t.accent_text })
+            .border_color(if active_or_connecting { t.danger } else { t.accent })
+            .text_color(if active_or_connecting { t.danger } else { t.accent_text })
             .hover(move |s| {
-                if connected {
+                if active_or_connecting {
                     s.bg(t.danger).text_color(t.accent_text)
                 } else {
                     s.bg(t.accent_hover)
                 }
             })
             .on_click(cx.listener(|this, _, _, cx| this.toggle_connect(cx)))
-            .child(if self.visa_busy && !connected {
-                "Connecting..."
+            .child(if connecting {
+                "Cancel Connecting..."
             } else if connected {
                 "Disconnect"
             } else {
@@ -1369,6 +1470,7 @@ impl MainView {
             });
 
         div()
+            .id("sidebar-scroll")
             .w(px(304.0))
             .flex_shrink_0()
             .h_full()
@@ -1379,7 +1481,7 @@ impl MainView {
             .flex()
             .flex_col()
             .gap(px(12.0))
-            .overflow_hidden()
+            .overflow_y_scroll()
             .child(match self.settings.mode {
                 CommMode::Serial => self.render_serial_panel(cx).into_any_element(),
                 CommMode::Tcp => self.render_tcp_panel(cx).into_any_element(),
@@ -1680,6 +1782,7 @@ impl MainView {
     fn render_visa_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let connected = self.is_connected();
+        let locked = self.is_session_locked();
 
         div()
             .flex()
@@ -1706,11 +1809,11 @@ impl MainView {
                                             "visa-pick-btn",
                                             format!("List ({})", self.visa_resources.len()),
                                             false,
-                                            !connected && !self.visa_resources.is_empty(),
+                                            !locked && !self.visa_resources.is_empty(),
                                             t,
                                         )
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            if !this.is_connected()
+                                            if !this.is_session_locked()
                                                 && !this.visa_resources.is_empty()
                                             {
                                                 this.active_dropdown =
@@ -1724,11 +1827,11 @@ impl MainView {
                                             "visa-scan-btn",
                                             if self.visa_busy { "..." } else { "Scan" },
                                             false,
-                                            !connected && !self.visa_busy,
+                                            !locked && !self.visa_busy,
                                             t,
                                         )
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            if !this.is_connected() {
+                                            if !this.is_session_locked() && !this.visa_busy {
                                                 this.refresh_visa_resources(cx);
                                             }
                                         })),
@@ -1746,10 +1849,16 @@ impl MainView {
                     .child(div().flex().flex_wrap().gap(px(4.0)).children(
                         VISA_TIMEOUT_OPTIONS.into_iter().map(|ms| {
                             let active = self.settings.visa_timeout_ms == ms;
-                            small_button(format!("visa-tmo-{ms}"), ms.to_string(), active, true, t)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.set_visa_timeout(ms, cx);
-                                }))
+                            small_button(
+                                format!("visa-tmo-{ms}"),
+                                ms.to_string(),
+                                active,
+                                !self.visa_busy && !self.is_connecting,
+                                t,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_visa_timeout(ms, cx);
+                            }))
                         }),
                     )),
             )
@@ -1812,7 +1921,7 @@ impl MainView {
 
     fn render_visa_status_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
-        let connected = self.is_connected();
+        let locked = self.is_session_locked();
         let (badge_fg, badge_bg) = match &self.visa_status {
             VisaDllStatus::Loaded { .. } => (t.success, t.success_bg),
             VisaDllStatus::Mock => (t.accent, t.accent_soft),
@@ -1821,6 +1930,7 @@ impl MainView {
 
         div()
             .mt_auto()
+            .flex_shrink_0()
             .p(px(10.0))
             .rounded(px(7.0))
             .bg(t.card_bg)
@@ -1837,6 +1947,7 @@ impl MainView {
                     .child(section_title("VISA RUNTIME", t))
                     .child(
                         div()
+                            .flex_shrink_0()
                             .px(px(6.0))
                             .py(px(2.0))
                             .rounded(px(4.0))
@@ -1863,12 +1974,12 @@ impl MainView {
                             "visa-backend-native",
                             "Native DLL",
                             !self.settings.visa_use_mock,
-                            !connected,
+                            !locked,
                             t,
                         )
                         .flex_1()
                         .on_click(cx.listener(|this, _, _, cx| {
-                            if !this.is_connected() && this.settings.visa_use_mock {
+                            if !this.is_session_locked() && this.settings.visa_use_mock {
                                 this.settings.visa_use_mock = false;
                                 this.reload_visa_backend(cx);
                             }
@@ -1879,12 +1990,12 @@ impl MainView {
                             "visa-backend-mock",
                             "Mock Sim",
                             self.settings.visa_use_mock,
-                            !connected,
+                            !locked,
                             t,
                         )
                         .flex_1()
                         .on_click(cx.listener(|this, _, _, cx| {
-                            if !this.is_connected() && !this.settings.visa_use_mock {
+                            if !this.is_session_locked() && !this.settings.visa_use_mock {
                                 this.settings.visa_use_mock = true;
                                 this.reload_visa_backend(cx);
                             }
@@ -1900,25 +2011,25 @@ impl MainView {
                             "visa-browse-dll-btn",
                             "Select DLL...",
                             false,
-                            !connected && !self.is_dialog_open,
+                            !locked && !self.is_dialog_open,
                             t,
                         )
                         .flex_1()
                         .on_click(cx.listener(|this, _, _, cx| this.browse_visa_dll(cx))),
                     )
                     .child(
-                        small_button("visa-reload-dll-btn", "Reload", false, !connected, t)
+                        small_button("visa-reload-dll-btn", "Reload", false, !locked, t)
                             .on_click(cx.listener(|this, _, _, cx| {
-                                if !this.is_connected() {
+                                if !this.is_session_locked() {
                                     this.reload_visa_backend(cx);
                                 }
                             })),
                     )
                     .when(!self.settings.visa_dll_path.is_empty(), |el| {
                         el.child(
-                            small_button("visa-clear-dll-btn", "Auto", false, !connected, t)
+                            small_button("visa-clear-dll-btn", "Auto", false, !locked, t)
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    if !this.is_connected() {
+                                    if !this.is_session_locked() {
                                         this.settings.visa_dll_path.clear();
                                         this.reload_visa_backend(cx);
                                     }
@@ -1948,32 +2059,46 @@ impl MainView {
                     .gap(px(6.0))
                     .child(div().w(px(210.0)).child(self.search_input.clone()))
                     .child(
-                        filter_chip("flt-rx", "RX", self.filter_rx, t.rx_color, t.rx_bg, t)
+                        filter_chip("flt-rx", "RX", self.logs.filter_rx, t.rx_color, t.rx_bg, t)
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.filter_rx = !this.filter_rx;
+                                this.logs.filter_rx = !this.logs.filter_rx;
                                 this.rebuild_visible_logs(cx);
                             })),
                     )
                     .child(
-                        filter_chip("flt-tx", "TX", self.filter_tx, t.tx_color, t.tx_bg, t)
+                        filter_chip("flt-tx", "TX", self.logs.filter_tx, t.tx_color, t.tx_bg, t)
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.filter_tx = !this.filter_tx;
+                                this.logs.filter_tx = !this.logs.filter_tx;
                                 this.rebuild_visible_logs(cx);
                             })),
                     )
                     .child(
-                        filter_chip("flt-sys", "SYS", self.filter_sys, t.sys_color, t.sys_bg, t)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.filter_sys = !this.filter_sys;
-                                this.rebuild_visible_logs(cx);
-                            })),
+                        filter_chip(
+                            "flt-sys",
+                            "SYS",
+                            self.logs.filter_sys,
+                            t.sys_color,
+                            t.sys_bg,
+                            t,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.logs.filter_sys = !this.logs.filter_sys;
+                            this.rebuild_visible_logs(cx);
+                        })),
                     )
                     .child(
-                        filter_chip("flt-err", "ERR", self.filter_err, t.err_color, t.err_bg, t)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.filter_err = !this.filter_err;
-                                this.rebuild_visible_logs(cx);
-                            })),
+                        filter_chip(
+                            "flt-err",
+                            "ERR",
+                            self.logs.filter_err,
+                            t.err_color,
+                            t.err_bg,
+                            t,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.logs.filter_err = !this.logs.filter_err;
+                            this.rebuild_visible_logs(cx);
+                        })),
                     )
                     .child(div().flex_1())
                     .child(
@@ -1997,8 +2122,7 @@ impl MainView {
                     .child(
                         small_button("clear-log-btn", "Clear", false, true, t).on_click(
                             cx.listener(|this, _, _, cx| {
-                                this.all_logs.clear();
-                                this.visible_indices.clear();
+                                this.logs.clear();
                                 this.frame_assembler.clear();
                                 cx.notify();
                             }),
@@ -2067,8 +2191,8 @@ impl MainView {
                                     t,
                                 )
                                 .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.flush_pending_frame(cx);
                                     this.settings.rx_delimiter = delim;
-                                    this.frame_assembler.clear();
                                     save_settings(&this.settings);
                                     cx.notify();
                                 }))
@@ -2093,7 +2217,7 @@ impl MainView {
 
     fn render_log_viewport(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
-        let count = self.visible_indices.len();
+        let count = self.logs.visible_len();
 
         let body = if count == 0 {
             div()
@@ -2113,10 +2237,7 @@ impl MainView {
                     let t = this.theme;
                     let mut rows = Vec::with_capacity(range.len());
                     for vis_row in range {
-                        let Some(&log_idx) = this.visible_indices.get(vis_row) else {
-                            continue;
-                        };
-                        let Some(entry) = this.all_logs.get(log_idx) else {
+                        let Some(entry) = this.logs.get_visible(vis_row) else {
                             continue;
                         };
                         let (badge_fg, badge_bg) = match entry.category {
@@ -2311,6 +2432,7 @@ impl MainView {
                             .child("Send"),
                     )
                     .when(is_visa_connected, |el| {
+                        let busy = self.visa_busy;
                         el.child(
                             div()
                                 .id("composer-visa-read-btn")
@@ -2321,15 +2443,21 @@ impl MainView {
                                 .bg(t.card_bg)
                                 .border_1()
                                 .border_color(t.border_subtle)
-                                .text_color(t.text_primary)
+                                .text_color(if busy { t.text_muted } else { t.text_primary })
                                 .text_size(px(12.0))
                                 .font_weight(FontWeight::MEDIUM)
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(t.card_hover).border_color(t.border_hover))
-                                .on_click(cx.listener(|this, _, _, cx| this.visa_manual_read(cx)))
+                                .when(!busy, |el| {
+                                    el.cursor_pointer()
+                                        .hover(move |s| {
+                                            s.bg(t.card_hover).border_color(t.border_hover)
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.visa_manual_read(cx);
+                                        }))
+                                })
                                 .child("Read"),
                         )
                     }),

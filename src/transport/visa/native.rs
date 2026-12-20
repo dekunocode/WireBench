@@ -1,4 +1,4 @@
-use std::ffi::{CStr, CString, c_char};
+use std::ffi::{CString, c_char};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -12,7 +12,7 @@ type ViObject = u32;
 type ViFindList = u32;
 type ViUInt32 = u32;
 type ViAttr = u32;
-type ViAttrState = u64;
+type ViAttrState = usize;
 
 const VI_SUCCESS: ViStatus = 0;
 const VI_SUCCESS_TERM_CHAR: ViStatus = 0x3FFF_0005;
@@ -64,31 +64,34 @@ struct VisaApi {
 unsafe impl Send for VisaApi {}
 unsafe impl Sync for VisaApi {}
 
+fn c_buf_to_string(buf: &[u8]) -> String {
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    String::from_utf8_lossy(&buf[..end]).into_owned()
+}
+
+unsafe fn load_symbol<T: Copy>(lib: &Library, path: &Path, name: &[u8]) -> Result<T, String> {
+    let sym: Symbol<T> = unsafe { lib.get(name) }.map_err(|e| {
+        format!(
+            "{} missing symbol {}: {e}",
+            path.display(),
+            c_buf_to_string(name)
+        )
+    })?;
+    Ok(*sym)
+}
+
 impl VisaApi {
     fn load(path: &Path) -> Result<Self, String> {
         unsafe {
             let lib = Library::new(path).map_err(|e| format!("{}: {e}", path.display()))?;
-            let load_sym = |name: &[u8]| -> Result<*const (), String> {
-                let sym: Symbol<*const ()> = lib.get(name).map_err(|e| {
-                    format!(
-                        "{} missing symbol {}: {e}",
-                        path.display(),
-                        String::from_utf8_lossy(name)
-                    )
-                })?;
-                Ok(*sym)
-            };
-
-            let vi_open_default_rm: FnViOpenDefaultRM =
-                std::mem::transmute(load_sym(b"viOpenDefaultRM\0")?);
-            let vi_find_rsrc: FnViFindRsrc = std::mem::transmute(load_sym(b"viFindRsrc\0")?);
-            let vi_find_next: FnViFindNext = std::mem::transmute(load_sym(b"viFindNext\0")?);
-            let vi_open: FnViOpen = std::mem::transmute(load_sym(b"viOpen\0")?);
-            let vi_close: FnViClose = std::mem::transmute(load_sym(b"viClose\0")?);
-            let vi_set_attribute: FnViSetAttribute =
-                std::mem::transmute(load_sym(b"viSetAttribute\0")?);
-            let vi_write: FnViWrite = std::mem::transmute(load_sym(b"viWrite\0")?);
-            let vi_read: FnViRead = std::mem::transmute(load_sym(b"viRead\0")?);
+            let vi_open_default_rm = load_symbol(&lib, path, b"viOpenDefaultRM\0")?;
+            let vi_find_rsrc = load_symbol(&lib, path, b"viFindRsrc\0")?;
+            let vi_find_next = load_symbol(&lib, path, b"viFindNext\0")?;
+            let vi_open = load_symbol(&lib, path, b"viOpen\0")?;
+            let vi_close = load_symbol(&lib, path, b"viClose\0")?;
+            let vi_set_attribute = load_symbol(&lib, path, b"viSetAttribute\0")?;
+            let vi_write = load_symbol(&lib, path, b"viWrite\0")?;
+            let vi_read = load_symbol(&lib, path, b"viRead\0")?;
             let vi_status_desc: Option<FnViStatusDesc> = lib
                 .get::<FnViStatusDesc>(b"viStatusDesc\0")
                 .ok()
@@ -114,10 +117,7 @@ impl VisaApi {
             let mut buf = [0u8; 256];
             let rc = unsafe { desc_fn(obj, status, buf.as_mut_ptr().cast::<c_char>()) };
             if rc >= 0 {
-                let text = unsafe { CStr::from_ptr(buf.as_ptr().cast::<c_char>()) }
-                    .to_string_lossy()
-                    .trim()
-                    .to_string();
+                let text = c_buf_to_string(&buf).trim().to_string();
                 if !text.is_empty() {
                     return format!("[0x{:08X}] {text}", status as u32);
                 }
@@ -186,8 +186,8 @@ pub fn build_visa_dll_candidates(custom_path: &str) -> Vec<CandidatePath> {
 fn query_registry_visa_dll_paths() -> Vec<PathBuf> {
     use std::os::windows::ffi::OsStrExt;
     use windows::Win32::System::Registry::{
-        HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_VALUE_TYPE, RegCloseKey, RegOpenKeyExW,
-        RegQueryValueExW,
+        HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE, RegCloseKey,
+        RegOpenKeyExW, RegQueryValueExW,
     };
     use windows::core::PCWSTR;
 
@@ -247,11 +247,16 @@ fn query_registry_visa_dll_paths() -> Vec<PathBuf> {
                     Some(&mut len),
                 )
             };
-            if qrc.is_ok() && len >= 2 {
+            if qrc.is_ok()
+                && len >= 2
+                && (val_type == REG_SZ || val_type == REG_EXPAND_SZ)
+            {
                 let u16_len = (len as usize / 2).min(buf.len() / 2);
                 let wide: Vec<u16> = buf[..u16_len * 2]
-                    .chunks_exact(2)
-                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&c| u16::from_le_bytes(c))
                     .take_while(|&w| w != 0)
                     .collect();
                 let raw = String::from_utf16_lossy(&wide).trim().to_string();
@@ -379,9 +384,7 @@ impl VisaBackend for NativeVisaBackend {
         }
 
         if ret_cnt > 0 {
-            let first = unsafe { CStr::from_ptr(desc_buf.as_ptr().cast::<c_char>()) }
-                .to_string_lossy()
-                .into_owned();
+            let first = c_buf_to_string(&desc_buf);
             if !first.is_empty() {
                 resources.push(first);
             }
@@ -392,9 +395,7 @@ impl VisaBackend for NativeVisaBackend {
                 if next_rc < 0 {
                     break;
                 }
-                let item = unsafe { CStr::from_ptr(desc_buf.as_ptr().cast::<c_char>()) }
-                    .to_string_lossy()
-                    .into_owned();
+                let item = c_buf_to_string(&desc_buf);
                 if !item.is_empty() {
                     resources.push(item);
                 }
@@ -402,7 +403,9 @@ impl VisaBackend for NativeVisaBackend {
         }
 
         unsafe {
-            (api.vi_close)(find_list);
+            if find_list != 0 {
+                (api.vi_close)(find_list);
+            }
             (api.vi_close)(rm);
         }
         Ok(resources)
@@ -434,7 +437,9 @@ impl VisaBackend for NativeVisaBackend {
             return Err(VisaError::Io(format!("viOpen({resource}) failed {msg}")));
         }
 
-        let _ = unsafe { (api.vi_set_attribute)(session, VI_ATTR_TMO_VALUE, timeout_ms as u64) };
+        let _ = unsafe {
+            (api.vi_set_attribute)(session, VI_ATTR_TMO_VALUE, timeout_ms as ViAttrState)
+        };
 
         Ok(Box::new(NativeVisaSession {
             api,
@@ -458,8 +463,9 @@ impl VisaSession for NativeVisaSession {
     }
 
     fn set_timeout_ms(&mut self, timeout_ms: u32) -> Result<(), VisaError> {
-        let rc =
-            unsafe { (self.api.vi_set_attribute)(self.session, VI_ATTR_TMO_VALUE, timeout_ms as u64) };
+        let rc = unsafe {
+            (self.api.vi_set_attribute)(self.session, VI_ATTR_TMO_VALUE, timeout_ms as ViAttrState)
+        };
         if rc < 0 {
             return Err(VisaError::Io(format!(
                 "viSetAttribute(TMO) failed {}",
@@ -470,15 +476,10 @@ impl VisaSession for NativeVisaSession {
     }
 
     fn write(&mut self, data: &[u8]) -> Result<usize, VisaError> {
+        let len = ViUInt32::try_from(data.len())
+            .map_err(|_| VisaError::Io("VISA write payload exceeds 4 GiB limit.".into()))?;
         let mut ret_cnt: ViUInt32 = 0;
-        let rc = unsafe {
-            (self.api.vi_write)(
-                self.session,
-                data.as_ptr(),
-                data.len() as ViUInt32,
-                &mut ret_cnt,
-            )
-        };
+        let rc = unsafe { (self.api.vi_write)(self.session, data.as_ptr(), len, &mut ret_cnt) };
         if rc == VI_ERROR_TMO {
             return Err(VisaError::Timeout);
         }
@@ -488,7 +489,7 @@ impl VisaSession for NativeVisaSession {
                 self.api.describe_status(self.session, rc)
             )));
         }
-        Ok(ret_cnt as usize)
+        Ok((ret_cnt as usize).min(data.len()))
     }
 
     fn read(&mut self) -> Result<Vec<u8>, VisaError> {
@@ -518,7 +519,7 @@ impl VisaSession for NativeVisaSession {
                     self.api.describe_status(self.session, rc)
                 )));
             }
-            let count = (ret_cnt as usize).min(chunk.len());
+            let count = (ret_cnt as usize).min(req as usize);
             response.extend_from_slice(&chunk[..count]);
             if rc == VI_SUCCESS || rc == VI_SUCCESS_TERM_CHAR || rc != VI_SUCCESS_MAX_CNT || count == 0
             {
@@ -579,5 +580,13 @@ mod tests {
             }
             VisaDllStatus::Mock => panic!("Native backend should never report Mock status"),
         }
+    }
+
+    #[test]
+    fn c_buf_to_string_handles_missing_nul_and_embedded_nul() {
+        assert_eq!(c_buf_to_string(b"USB0::INSTR\0garbage"), "USB0::INSTR");
+        assert_eq!(c_buf_to_string(b"NO_NUL_TERMINATOR"), "NO_NUL_TERMINATOR");
+        assert_eq!(c_buf_to_string(b"\0ignored"), "");
+        assert_eq!(c_buf_to_string(b""), "");
     }
 }

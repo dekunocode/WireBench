@@ -122,10 +122,11 @@ pub fn list_serial_ports() -> Vec<SerialPortEntry> {
         .into_iter()
         .map(|info| {
             let key = info.port_name.to_ascii_uppercase();
-            let desc = friendly_map.get(&key).cloned().or_else(|| match info.port_type {
+            let usb_product = match info.port_type {
                 serialport::SerialPortType::UsbPort(usb) => usb.product,
                 _ => None,
-            });
+            };
+            let desc = friendly_map.get(&key).cloned().or(usb_product);
             let display_name = match desc {
                 Some(d) if !d.is_empty() => format!("{} — {}", info.port_name, d),
                 _ => info.port_name.clone(),
@@ -201,8 +202,10 @@ fn query_windows_com_friendly_names() -> HashMap<String, String> {
         if ok.is_ok() && required >= 2 {
             let u16_len = (required as usize / 2).min(buf.len() / 2);
             let wide: Vec<u16> = buf[..u16_len * 2]
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| u16::from_le_bytes(c))
                 .take_while(|&w| w != 0)
                 .collect();
             let caption = String::from_utf16_lossy(&wide);

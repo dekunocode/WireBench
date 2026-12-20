@@ -155,12 +155,14 @@ mod tests {
     fn settings_roundtrip_json() {
         let dir = std::env::temp_dir().join(format!("wirebench_test_{}", std::process::id()));
         let path = dir.join("settings.json");
-        let mut s = AppSettings::default();
-        s.tcp_host = "192.168.1.50".into();
-        s.tcp_port = 5025;
-        s.visa_dll_path = r"C:\custom\visa64.dll".into();
-        s.theme = ThemeMode::Light;
-        s.encoding = TextEncoding::ShiftJis;
+        let s = AppSettings {
+            tcp_host: "192.168.1.50".into(),
+            tcp_port: 5025,
+            visa_dll_path: r"C:\custom\visa64.dll".into(),
+            theme: ThemeMode::Light,
+            encoding: TextEncoding::ShiftJis,
+            ..AppSettings::default()
+        };
         save_settings_to(&path, &s).unwrap();
 
         let loaded = load_settings_from(&path);

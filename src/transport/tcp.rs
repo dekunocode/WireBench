@@ -161,4 +161,29 @@ mod tests {
         conn.close();
         server.join().unwrap();
     }
+
+    #[test]
+    fn tcp_close_does_not_deadlock_when_bounded_channel_is_full() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let payload = [b'X'; 4096];
+            for _ in 0..32 {
+                if sock.write_all(&payload).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let (tx, rx) = async_channel::bounded(1);
+        let mut conn =
+            TcpConnection::connect("127.0.0.1", port, Duration::from_secs(2), tx).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        // Closing/dropping the receiver before closing the connection unblocks send_blocking.
+        drop(rx);
+        conn.close();
+        server.join().unwrap();
+    }
 }

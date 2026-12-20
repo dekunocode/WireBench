@@ -25,10 +25,7 @@ unicode-segmentation = "1"
 version = "0.62"
 features = [
   "Win32_Devices_DeviceAndDriverInstallation",
-  "Win32_Foundation",
-  "Win32_System_LibraryLoader",
   "Win32_System_Registry",
-  "Win32_UI_WindowsAndMessaging",
 ]
 
 [build-dependencies]

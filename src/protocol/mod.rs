@@ -2,6 +2,8 @@ pub mod control_code;
 pub mod frame;
 pub mod scpi;
 
+use std::collections::VecDeque;
+
 use chrono::{DateTime, Local};
 use serde::{Deserialize, Serialize};
 
@@ -170,6 +172,146 @@ impl LogEntry {
     }
 }
 
+pub const MAX_LOG_ENTRIES: usize = 2000;
+pub const MAX_LOG_BYTES: usize = 16 * 1024 * 1024;
+
+pub fn contains_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.len() > h.len() {
+        return false;
+    }
+    h.windows(n.len())
+        .any(|win| win.iter().zip(n).all(|(&a, &b)| a.to_ascii_lowercase() == b))
+}
+
+/// Bounded log ring buffer with O(1) eviction and synchronized filtered view.
+pub struct LogStore {
+    entries: VecDeque<LogEntry>,
+    visible_seqs: VecDeque<u64>,
+    base_seq: u64,
+    total_bytes: usize,
+    max_entries: usize,
+    max_bytes: usize,
+    pub filter_rx: bool,
+    pub filter_tx: bool,
+    pub filter_sys: bool,
+    pub filter_err: bool,
+    query_lower: String,
+}
+
+impl Default for LogStore {
+    fn default() -> Self {
+        Self::new(MAX_LOG_ENTRIES, MAX_LOG_BYTES)
+    }
+}
+
+impl LogStore {
+    pub fn new(max_entries: usize, max_bytes: usize) -> Self {
+        let cap = max_entries.max(1);
+        Self {
+            entries: VecDeque::with_capacity(cap.min(MAX_LOG_ENTRIES)),
+            visible_seqs: VecDeque::with_capacity(cap.min(MAX_LOG_ENTRIES)),
+            base_seq: 0,
+            total_bytes: 0,
+            max_entries: cap,
+            max_bytes: max_bytes.max(64),
+            filter_rx: true,
+            filter_tx: true,
+            filter_sys: true,
+            filter_err: true,
+            query_lower: String::new(),
+        }
+    }
+
+    pub fn push(&mut self, entry: LogEntry) -> bool {
+        let incoming_len = entry.message.len();
+        while self.entries.len() >= self.max_entries
+            || (!self.entries.is_empty() && self.total_bytes.saturating_add(incoming_len) > self.max_bytes)
+        {
+            if let Some(evicted) = self.entries.pop_front() {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.message.len());
+                if self.visible_seqs.front() == Some(&self.base_seq) {
+                    self.visible_seqs.pop_front();
+                }
+                self.base_seq = self.base_seq.wrapping_add(1);
+            }
+        }
+
+        let seq = self.base_seq.wrapping_add(self.entries.len() as u64);
+        let matched = self.matches_filters(&entry);
+        self.total_bytes = self.total_bytes.saturating_add(incoming_len);
+        self.entries.push_back(entry);
+        if matched {
+            self.visible_seqs.push_back(seq);
+        }
+        matched
+    }
+
+    pub fn set_query(&mut self, query: &str) {
+        let lowered = query.to_ascii_lowercase();
+        if self.query_lower != lowered {
+            self.query_lower = lowered;
+            self.rebuild_visible();
+        }
+    }
+
+    pub fn rebuild_visible(&mut self) {
+        self.visible_seqs.clear();
+        for (idx, entry) in self.entries.iter().enumerate() {
+            if self.matches_filters(entry) {
+                self.visible_seqs
+                    .push_back(self.base_seq.wrapping_add(idx as u64));
+            }
+        }
+    }
+
+    pub fn visible_len(&self) -> usize {
+        self.visible_seqs.len()
+    }
+
+    pub fn get_visible(&self, row: usize) -> Option<&LogEntry> {
+        let seq = *self.visible_seqs.get(row)?;
+        let offset = seq.wrapping_sub(self.base_seq) as usize;
+        self.entries.get(offset)
+    }
+
+    pub fn visible_lines_text(&self) -> String {
+        self.visible_seqs
+            .iter()
+            .filter_map(|&seq| self.entries.get(seq.wrapping_sub(self.base_seq) as usize))
+            .map(LogEntry::to_display_line)
+            .collect::<Vec<_>>()
+            .join("\r\n")
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.visible_seqs.clear();
+        self.total_bytes = 0;
+    }
+
+    fn matches_filters(&self, entry: &LogEntry) -> bool {
+        let cat_ok = match entry.category {
+            LogCategory::Receive => self.filter_rx,
+            LogCategory::Transmit => self.filter_tx,
+            LogCategory::System => self.filter_sys,
+            LogCategory::Error => self.filter_err,
+        };
+        if !cat_ok {
+            return false;
+        }
+        if self.query_lower.is_empty() {
+            return true;
+        }
+        contains_ascii_case_insensitive(&entry.message, &self.query_lower)
+            || contains_ascii_case_insensitive(entry.category.label(), &self.query_lower)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -193,5 +335,31 @@ mod tests {
         assert_eq!(TxDelimiter::Cr.bytes(), b"\r");
         assert_eq!(TxDelimiter::Lf.bytes(), b"\n");
         assert_eq!(TxDelimiter::CrLf.bytes(), b"\r\n");
+    }
+
+    #[test]
+    fn log_store_evicts_in_o1_while_keeping_filter_view_consistent() {
+        let mut store = LogStore::new(3, 1024);
+        store.set_query("idn");
+        assert!(store.push(LogEntry::new(LogCategory::Transmit, "*IDN?")));
+        assert!(!store.push(LogEntry::new(LogCategory::Receive, "OK")));
+        assert!(store.push(LogEntry::new(LogCategory::Receive, "Keysight IDN")));
+        assert_eq!(store.visible_len(), 2);
+        assert_eq!(store.get_visible(0).unwrap().message, "*IDN?");
+        assert_eq!(store.get_visible(1).unwrap().message, "Keysight IDN");
+
+        // Pushing a 4th item evicts "*IDN?" from both entries and visible_seqs.
+        assert!(!store.push(LogEntry::new(LogCategory::System, "Other")));
+        assert_eq!(store.visible_len(), 1);
+        assert_eq!(store.get_visible(0).unwrap().message, "Keysight IDN");
+    }
+
+    #[test]
+    fn log_store_enforces_byte_budget() {
+        let mut store = LogStore::new(100, 128);
+        store.push(LogEntry::new(LogCategory::Receive, "A".repeat(80)));
+        store.push(LogEntry::new(LogCategory::Receive, "B".repeat(80)));
+        assert_eq!(store.visible_len(), 1);
+        assert_eq!(store.get_visible(0).unwrap().message, "B".repeat(80));
     }
 }

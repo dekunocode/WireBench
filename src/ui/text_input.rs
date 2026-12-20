@@ -197,15 +197,23 @@ impl TextInput {
             .unwrap_or(self.content.len())
     }
 
+    fn clamp_char_boundary(&self, offset: usize) -> usize {
+        let mut idx = offset.min(self.content.len());
+        while idx > 0 && !self.content.is_char_boundary(idx) {
+            idx -= 1;
+        }
+        idx
+    }
+
     fn move_to(&mut self, offset: usize, cx: &mut Context<Self>) {
-        let clamped = offset.min(self.content.len());
+        let clamped = self.clamp_char_boundary(offset);
         self.selected_range = clamped..clamped;
         self.selection_reversed = false;
         cx.notify();
     }
 
     fn select_to(&mut self, offset: usize, cx: &mut Context<Self>) {
-        let clamped = offset.min(self.content.len());
+        let clamped = self.clamp_char_boundary(offset);
         if self.selection_reversed {
             self.selected_range.start = clamped;
         } else {
@@ -249,7 +257,9 @@ impl TextInput {
     }
 
     fn range_from_utf16(&self, range: &Range<usize>) -> Range<usize> {
-        self.offset_from_utf16(range.start)..self.offset_from_utf16(range.end)
+        let a = self.offset_from_utf16(range.start);
+        let b = self.offset_from_utf16(range.end);
+        a.min(b)..a.max(b)
     }
 
     fn offset_from_utf16_in_str(&self, s: &str, utf16_off: usize) -> usize {
@@ -522,9 +532,9 @@ impl EntityInputHandler for TextInput {
         self.selected_range = new_selected_range_utf16
             .as_ref()
             .map(|r| {
-                let start = range.start + self.offset_from_utf16_in_str(new_text, r.start);
-                let end = range.start + self.offset_from_utf16_in_str(new_text, r.end);
-                start..end
+                let a = range.start + self.offset_from_utf16_in_str(new_text, r.start);
+                let b = range.start + self.offset_from_utf16_in_str(new_text, r.end);
+                a.min(b)..a.max(b)
             })
             .unwrap_or_else(|| {
                 let c = range.start + new_text.len();
