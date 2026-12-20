@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 pub use control_code::{parse_hex_bytes, parse_mixed_text, to_hex};
 pub use frame::{ReceiveDelimiterMode, ReceiveFrameAssembler};
-pub use scpi::{is_scpi_query, parse_idn_display_name};
+pub use scpi::{is_idn_query, parse_idn_display_name, should_visa_read_after_send};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum TextEncoding {
@@ -170,6 +170,30 @@ impl LogEntry {
             self.message
         )
     }
+}
+
+/// Keeps raw RX chunks single-line so fixed-height log rows never clip subsequent lines.
+pub fn sanitize_single_line_log(text: &str, show_delimiter_tags: bool) -> String {
+    if !text.contains(['\r', '\n']) {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len() + 8);
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                    out.push_str(if show_delimiter_tags { "[CRLF]" } else { " " });
+                } else {
+                    out.push_str(if show_delimiter_tags { "[CR]" } else { " " });
+                }
+            }
+            '\n' => out.push_str(if show_delimiter_tags { "[LF]" } else { " " }),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 pub const MAX_LOG_ENTRIES: usize = 2000;
@@ -352,6 +376,16 @@ mod tests {
         assert!(!store.push(LogEntry::new(LogCategory::System, "Other")));
         assert_eq!(store.visible_len(), 1);
         assert_eq!(store.get_visible(0).unwrap().message, "Keysight IDN");
+    }
+
+    #[test]
+    fn sanitize_single_line_log_prevents_multiline_row_clipping() {
+        assert_eq!(sanitize_single_line_log("PLAIN", true), "PLAIN");
+        assert_eq!(
+            sanitize_single_line_log("A\r\nB\nC\r", true),
+            "A[CRLF]B[LF]C[CR]"
+        );
+        assert_eq!(sanitize_single_line_log("A\r\nB\nC\r", false), "A B C ");
     }
 
     #[test]

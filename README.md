@@ -1,21 +1,96 @@
 # WireBench
 
-Fast native Windows Serial / TCP / VISA communication monitor built with Rust + GPUI.
+**Rust + GPUI** で構築された、Windows 向けの高速・ネイティブな **Serial / TCP / VISA** 通信モニター＆計測器テストワークベンチです。
 
-## Features (Phase 1 MVP)
+シリアル機器（COM ポート）、TCP ソケット、NI-VISA / Keysight IO Libraries などの計測器（SCPI / VISA）を単一の軽量デスクトップアプリで扱い、コマンド送信からログ解析までを最小限のマウス移動とキーボード操作で行えます。
 
-- **Serial**: COM port discovery with Windows SetupAPI friendly device names, baud rate (1200–921600), parity, data bits, stop bits, flow control (`None` / `XON/XOFF` / `RTS/CTS`), and live `DTR` / `RTS` toggles.
-- **TCP Client**: Host/port connect with timeout, low-latency `TCP_NODELAY`, background read loop.
-- **VISA (Dynamic Runtime Loader + Mock Backend)**:
-  - Loads native `visa64.dll` dynamically at runtime via `libloading` (zero link-time VISA dependency).
-  - Search priority: (1) user-configured DLL path, (2) `%SYSTEMROOT%\System32\visa64.dll`, (3) Windows Registry (`HKLM\SOFTWARE\IVI Foundation\VISA` & vendor keys) and standard IVI/NI/Keysight/R&S paths.
-  - Launches cleanly even when no VISA DLL is installed; includes a built-in **Mock VISA Simulator** (`*IDN?`, `*RST`, `SYST:ERR?`, `MEAS:VOLT:DC?`, timeout & error simulation).
-  - Connects without auto-reading; supports query-then-read (`?`), manual `Read`, and `*IDN? Check` identification.
-- **Protocol & Logs**: UTF-8 / ASCII / Shift-JIS, Text / Hex send & receive, RX delimiters (`None` / `Auto` / `CR` / `LF` / `CRLF`), TX delimiters (`None` / `CR` / `LF` / `CRLF`), control code tokens (`[STX]`, `[ETX]`, `[0xFF]`), virtualized colored RX/TX/SYSTEM/ERROR log viewport, search & category filters, auto-scroll, async log save, Enter send + Up/Down history, SCPI presets, RX/TX byte counters, Dark/Light themes, and JSON settings in `%APPDATA%\WireBench\settings.json`.
+![WireBench Dark Theme](docs/images/wirebench-dark.png)
 
-## Build & Test
+<details>
+<summary>ライトテーマ（Light Theme）のスクリーンショット</summary>
+
+![WireBench Light Theme](docs/images/wirebench-light.png)
+
+</details>
+
+---
+
+## 主な機能
+
+### 1. Serial（シリアル通信）
+- Windows SetupAPI（`SetupDiGetClassDevsW`）により、COM ポート番号とフレンドリーデバイス名（例：`COM3 — Silicon Labs CP210x...`）を自動検出・数値順ソート表示
+- ボーレート（`1200`〜`921600` bps）、データビット（`5/6/7/8`）、パリティ（`None/Odd/Even`）、ストップビット（`1/2`）、フロー制御（`None` / `XON/XOFF` / `RTS/CTS`）
+- 接続中のリアルタイム **DTR / RTS** 制御ライン切替（ハードウェアフロー制御時は RTS を自動保護）
+
+### 2. TCP クライアント
+- ホスト／IP アドレス＋ポート番号指定でタイムアウト付き非同期接続（UI スレッド非ブロック）
+- `TCP_NODELAY` 有効化による低遅延送受信とバックグラウンド受信ループ
+
+### 3. VISA（バージョン非依存の動的ネイティブ DLL ローダー ＋ 内蔵モック）
+- **静的リンク不要・バージョン非依存**: ビルド時に VISA SDK / `.lib` を必要とせず、実行時に `libloading` でネイティブ `visa64.dll` の C API シンボル（`viOpenDefaultRM` / `viFindRsrc` / `viOpen` / `viWrite` / `viRead` 等）を動的にロードします。
+- **DLL 探索優先順位**:
+  1. ユーザーが UI（`Select DLL...`）または設定で指定した任意の DLL パス
+  2. `%SYSTEMROOT%\System32\visa64.dll`（IVI Shared Components 標準配置）
+  3. Windows レジストリ（`HKLM\SOFTWARE\IVI Foundation\VISA`、NI-VISA、Keysight / Agilent IO Libraries Suite）および標準 IVI / ベンダーパス（NI / Keysight / R&S 等）
+  4. OS 標準 DLL 検索パス（`visa64.dll`）
+- **DLL 未導入環境でも安全に起動**: VISA ドライバが無い PC でもクラッシュせず起動し、内蔵の **Mock VISA シミュレータ（`Mock Sim`）** に切り替えて `*IDN?` / `*RST` / `*OPC?` / `SYST:ERR?` / `MEAS:VOLT:DC?` / `MEAS:CURR:DC?` やタイムアウト・エラー応答のテストが可能です。
+- **安全な計測器セッション制御**: 接続直後の自動リードを行わず、クエリ（`?`）送信後の自動リード切替、手動 `Read`、`*IDN? Check` による機種識別表示、タイムアウト変更（`500`〜`10000 ms`）に対応します。
+
+### 4. 操作しやすいコンポーザ上部配置 UI ＆ ログビューア
+- **送信エリア上部配置レイアウト**: コマンド入力欄、`TXT/HEX` 切替、`Send` / `Read`、SCPI クイックプリセット（`*IDN?`, `*RST`, `SYST:ERR?`, `*CLS`, `MEAS:VOLT:DC?`）、制御コード挿入ボタン（`[STX]`, `[ETX]`, `[CR]`, `[LF]`, `[0xFF]`）、TX デリミタを上部に集約し、接続設定やモード切替からのマウス移動距離を最小化。ログは直下へスムーズに流れます。
+- **キーボード操作**: `Enter` で即時送信、`↑` / `↓` で送信履歴（最大 100 件）を呼び出し、検索欄で `Esc` クリア。
+- **プロトコル・表示機能**:
+  - 文字コード：`UTF-8` / `ASCII` / `Shift-JIS`
+  - 表示・送信モード：`Text` / `Hex`（制御コードトークン `[STX]`・`[0xFF]` 等の混在送信に対応）
+  - RX デリミタ：`None` / `Auto` / `CR` / `LF` / `CRLF`（分割パケット再構成・タイムアウトフラッシュ・デリミタタグ `[CRLF]` 等表示対応）
+  - TX デリミタ：`None` / `CR` / `LF` / `CRLF`
+- **高速ログビューア**: 仮想スクロール（`uniform_list`）＋ O(1) リングバッファ（最大 2,000 行 / 16 MiB 上限）、`RX` / `TX` / `SYS` / `ERR` フィルタ、インクリメンタル検索、自動スクロール、非同期ファイル保存（`Save`）、送受信バイトカウンタ（クリックでリセット）。
+- **テーマ & 設定永続化**: Dark / Light テーマのワンクリック切替。接続設定・ウィンドウ位置/サイズは `%APPDATA%\WireBench\settings.json` に自動保存されます。
+
+---
+
+## 動作環境
+
+- **OS**: Windows 10 / 11 (x64)
+- **VISA 実機接続時**: NI-VISA / Keysight IO Libraries Suite / R&S VISA 等の 64-bit `visa64.dll`（未インストールでも Serial / TCP / Mock VISA は動作します）
+- **ビルド環境**: Rust ツールチェーン（Edition 2024 対応・MSVC ターゲット `x86_64-pc-windows-msvc`）および Windows SDK（リソースコンパイラ `rc.exe`）
+
+---
+
+## ビルド・テスト・実行
 
 ```powershell
+# ユニットテストの実行
 cargo test
+
+# 静的解析（警告ゼロチェック）
+cargo clippy --all-targets -- -D warnings
+
+# リリースビルド（アイコン・バージョン情報埋め込み済み）
 cargo build --release
+
+# 実行
+.\target\release\wirebench.exe
 ```
+
+---
+
+## プロジェクト構成
+
+```text
+├── resources/            # Win32 アプリケーションアイコン・バージョン情報 (.rc / .ico)
+├── docs/images/          # README 用スクリーンショット (Dark / Light)
+└── src/
+    ├── main.rs           # アプリ起動・ウィンドウ復元・終了時保存
+    ├── settings.rs       # JSON 設定の読み書き・マルチモニタ境界検証
+    ├── win32.rs          # Win32 HWND 抽出（ネイティブダイアログ親ウィンドウ連携）
+    ├── protocol/         # デリミタ再構成・制御コード/Hex パーサ・SCPI 判定・ログストア
+    ├── transport/        # Serial / TCP / VISA (動的 DLL ローダー & Mock バックエンド)
+    └── ui/               # GPUI メイン画面・カスタム TextInput・Dark/Light テーマ
+```
+
+---
+
+## ライセンス
+
+This project is licensed under the **MIT License** — 詳細は [LICENSE](LICENSE) を参照してください。

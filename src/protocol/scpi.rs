@@ -21,6 +21,22 @@ pub fn is_scpi_query(command: &str) -> bool {
     false
 }
 
+/// Detects whether a command is a standard IEEE 488.2 `*IDN?` query.
+pub fn is_idn_query(command: &str) -> bool {
+    command.trim().eq_ignore_ascii_case("*IDN?")
+}
+
+/// Determines whether a VISA send should be immediately followed by a `viRead`.
+/// `force_read` is only true for explicit actions such as `*IDN? Check`.
+pub fn should_visa_read_after_send(
+    raw: &str,
+    force_read: bool,
+    is_hex_send: bool,
+    auto_read_query: bool,
+) -> bool {
+    force_read || (!is_hex_send && auto_read_query && is_scpi_query(raw))
+}
+
 /// Parses a standard IEEE 488.2 `*IDN?` response (`Manufacturer,Model,Serial,Firmware`)
 /// and returns `"{Manufacturer} {Model}"`.
 pub fn parse_idn_display_name(response: &str) -> Option<String> {
@@ -47,6 +63,23 @@ mod tests {
         assert!(!is_scpi_query("DISP:TEXT \"READY?\""));
         assert!(!is_scpi_query("DISP:TEXT 'IS ''IT''?'"));
         assert!(!is_scpi_query("*RST"));
+    }
+
+    #[test]
+    fn idn_query_and_visa_read_after_send_rules() {
+        assert!(is_idn_query("*IDN?"));
+        assert!(is_idn_query("  *idn?  "));
+        assert!(!is_idn_query("*RST"));
+
+        // Explicit force_read (*IDN? Check) reads even when auto-read is disabled.
+        assert!(should_visa_read_after_send("*IDN?", true, false, false));
+        // Normal *IDN? respects auto_read_query = false.
+        assert!(!should_visa_read_after_send("*IDN?", false, false, false));
+        // Normal query with auto_read_query = true triggers read in Text mode, not Hex mode.
+        assert!(should_visa_read_after_send("MEAS:VOLT:DC?", false, false, true));
+        assert!(!should_visa_read_after_send("3F", false, true, true));
+        // Non-query commands do not auto-read.
+        assert!(!should_visa_read_after_send("*RST", false, false, true));
     }
 
     #[test]

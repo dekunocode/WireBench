@@ -9,8 +9,8 @@ use gpui::{
 
 use crate::protocol::{
     LogCategory, LogEntry, LogStore, ReceiveDelimiterMode, ReceiveFrameAssembler, TextEncoding,
-    TxDelimiter, ViewMode, is_scpi_query, parse_hex_bytes, parse_idn_display_name,
-    parse_mixed_text, to_hex,
+    TxDelimiter, ViewMode, is_idn_query, parse_hex_bytes, parse_idn_display_name,
+    parse_mixed_text, sanitize_single_line_log, should_visa_read_after_send, to_hex,
 };
 use crate::settings::{
     AppSettings, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, StoredWindowBounds, save_settings,
@@ -416,7 +416,8 @@ impl MainView {
     }
 
     fn emit_received_frame(&mut self, payload: &[u8], tag: &str) {
-        let mut text = self.settings.encoding.decode(payload);
+        let decoded = self.settings.encoding.decode(payload);
+        let mut text = sanitize_single_line_log(&decoded, self.settings.show_delimiter_tags);
         if self.settings.show_delimiter_tags && !tag.is_empty() {
             text.push_str(tag);
         }
@@ -980,7 +981,7 @@ impl MainView {
         if raw.is_empty() && self.settings.tx_delimiter == TxDelimiter::None {
             return;
         }
-        if self.send_payload_string(&raw, false, cx) {
+        if self.send_payload_string(&raw, false, false, cx) {
             self.push_history(&raw);
             self.composer_input.update(cx, |inp, cx| inp.clear(cx));
         }
@@ -988,7 +989,7 @@ impl MainView {
 
     fn send_preset(&mut self, preset: &str, cx: &mut Context<Self>) {
         if self.is_connected() {
-            if self.send_payload_string(preset, false, cx) {
+            if self.send_payload_string(preset, true, false, cx) {
                 self.push_history(preset);
             }
         } else {
@@ -1001,17 +1002,23 @@ impl MainView {
         if !matches!(self.connection, ActiveConnection::Visa { .. }) || self.visa_busy {
             return;
         }
-        let _ = self.send_payload_string("*IDN?", true, cx);
+        let _ = self.send_payload_string("*IDN?", true, true, cx);
     }
 
-    fn send_payload_string(&mut self, raw: &str, is_idn_check: bool, cx: &mut Context<Self>) -> bool {
+    fn send_payload_string(
+        &mut self,
+        raw: &str,
+        force_text: bool,
+        force_read: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if !self.is_connected() {
             self.append_log(LogCategory::Error, "Not connected.", cx);
             return false;
         }
 
         let (payload, display_tx, is_hex_send) =
-            if self.settings.view_mode == ViewMode::Hex && !is_idn_check {
+            if self.settings.view_mode == ViewMode::Hex && !force_text {
                 match parse_hex_bytes(raw) {
                     Ok(bytes) if !bytes.is_empty() => {
                         let hex_str = to_hex(&bytes);
@@ -1066,8 +1073,13 @@ impl MainView {
                     );
                     return false;
                 }
-                let read_after = is_idn_check
-                    || (!is_hex_send && self.settings.visa_read_after_send && is_scpi_query(raw));
+                let read_after = should_visa_read_after_send(
+                    raw,
+                    force_read,
+                    is_hex_send,
+                    self.settings.visa_read_after_send,
+                );
+                let parse_idn = !is_hex_send && (force_read || is_idn_query(raw));
                 let session_arc = Arc::clone(session);
                 let op_gen = self.connection_gen;
                 self.visa_busy = true;
@@ -1103,7 +1115,7 @@ impl MainView {
                                 view.tx_bytes = view.tx_bytes.saturating_add(written as u64);
                                 view.append_log(LogCategory::Transmit, display_tx, cx);
                                 if let Some(read_res) = read_opt {
-                                    view.handle_visa_read_result(read_res, is_idn_check, cx);
+                                    view.handle_visa_read_result(read_res, parse_idn, cx);
                                 }
                             }
                             Ok(Err(err)) => {
@@ -2045,7 +2057,7 @@ impl MainView {
             .w_full()
             .px(px(12.0))
             .py(px(8.0))
-            .bg(t.panel_bg)
+            .bg(t.bar_bg)
             .border_b_1()
             .border_color(t.border)
             .flex()
@@ -2322,6 +2334,8 @@ impl MainView {
         let t = self.theme;
         let connected = self.is_connected();
         let is_visa_connected = matches!(self.connection, ActiveConnection::Visa { .. });
+        let can_send = connected && !(is_visa_connected && self.visa_busy);
+        let is_hex = self.settings.view_mode == ViewMode::Hex;
 
         let scpi_presets = ["*IDN?", "*RST", "SYST:ERR?", "*CLS", "MEAS:VOLT:DC?"];
         let ctrl_tokens = ["[STX]", "[ETX]", "[CR]", "[LF]", "[0xFF]"];
@@ -2331,81 +2345,44 @@ impl MainView {
             .px(px(12.0))
             .py(px(10.0))
             .bg(t.panel_bg)
-            .border_t_1()
+            .border_b_1()
             .border_color(t.border)
             .flex()
             .flex_col()
             .gap(px(8.0))
             .child(
-                // Quick presets + Control codes + TX delimiter
-                div()
-                    .flex()
-                    .items_center()
-                    .flex_wrap()
-                    .gap(px(5.0))
-                    .child(field_label("SCPI:", t))
-                    .children(scpi_presets.into_iter().map(|cmd| {
-                        small_button(format!("preset-{cmd}"), cmd, false, true, t).on_click(
-                            cx.listener(move |this, _, _, cx| this.send_preset(cmd, cx)),
-                        )
-                    }))
-                    .child(div().w(px(6.0)))
-                    .child(field_label("Ctrl:", t))
-                    .children(ctrl_tokens.into_iter().map(|tok| {
-                        small_button(format!("ctrl-{tok}"), tok, false, true, t).on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                this.composer_input
-                                    .update(cx, |inp, cx| inp.insert_at_cursor(tok, cx));
-                            }),
-                        )
-                    }))
-                    .child(div().flex_1())
-                    .child(field_label("TX:", t))
-                    .children(TxDelimiter::ALL.into_iter().map(|d| {
-                        small_button(
-                            format!("txdelim-{}", d.label()),
-                            d.label(),
-                            self.settings.tx_delimiter == d,
-                            true,
-                            t,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.settings.tx_delimiter = d;
-                            save_settings(&this.settings);
-                            cx.notify();
-                        }))
-                    })),
-            )
-            .child(
-                // Input row
+                // Row 1: Mode toggle badge + Command input + Send / Read actions
                 div()
                     .flex()
                     .items_center()
                     .gap(px(8.0))
                     .child(
                         div()
+                            .id("composer-view-mode-btn")
                             .flex_shrink_0()
-                            .px(px(7.0))
+                            .px(px(8.0))
                             .h(px(34.0))
                             .rounded(px(6.0))
-                            .bg(t.card_bg)
+                            .bg(if is_hex { t.warning_bg } else { t.accent_soft })
                             .border_1()
-                            .border_color(t.border)
+                            .border_color(if is_hex { t.warning } else { t.accent })
                             .flex()
                             .items_center()
                             .font_family("Consolas")
                             .text_size(px(11.0))
                             .font_weight(FontWeight::BOLD)
-                            .text_color(if self.settings.view_mode == ViewMode::Hex {
-                                t.warning
-                            } else {
-                                t.accent
-                            })
-                            .child(if self.settings.view_mode == ViewMode::Hex {
-                                "HEX"
-                            } else {
-                                "TXT"
-                            }),
+                            .text_color(if is_hex { t.warning } else { t.accent })
+                            .cursor_pointer()
+                            .hover(move |s| s.border_color(t.border_hover))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let next = if this.settings.view_mode == ViewMode::Hex {
+                                    ViewMode::Text
+                                } else {
+                                    ViewMode::Hex
+                                };
+                                this.set_view_mode(next, cx);
+                            }))
+                            .child(if is_hex { "HEX" } else { "TXT" }),
                     )
                     .child(div().flex_1().min_w_0().child(self.composer_input.clone()))
                     .child(
@@ -2415,14 +2392,14 @@ impl MainView {
                             .h(px(34.0))
                             .px(px(16.0))
                             .rounded(px(6.0))
-                            .bg(if connected { t.accent } else { t.card_elevated })
-                            .text_color(if connected { t.accent_text } else { t.text_muted })
+                            .bg(if can_send { t.accent } else { t.card_elevated })
+                            .text_color(if can_send { t.accent_text } else { t.text_muted })
                             .text_size(px(12.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .flex()
                             .items_center()
                             .justify_center()
-                            .when(connected, |el| {
+                            .when(can_send, |el| {
                                 el.cursor_pointer()
                                     .hover(move |s| s.bg(t.accent_hover))
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -2461,6 +2438,66 @@ impl MainView {
                                 .child("Read"),
                         )
                     }),
+            )
+            .child(
+                // Row 2: Quick SCPI presets + Control codes + TX delimiter
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap(px(4.0))
+                            .child(field_label("SCPI:", t))
+                            .children(scpi_presets.into_iter().map(|cmd| {
+                                small_button(format!("preset-{cmd}"), cmd, false, true, t)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.send_preset(cmd, cx);
+                                    }))
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap(px(4.0))
+                            .child(field_label("Ctrl:", t))
+                            .children(ctrl_tokens.into_iter().map(|tok| {
+                                small_button(format!("ctrl-{tok}"), tok, false, true, t).on_click(
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.composer_input
+                                            .update(cx, |inp, cx| inp.insert_at_cursor(tok, cx));
+                                    }),
+                                )
+                            })),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(field_label("TX:", t))
+                            .children(TxDelimiter::ALL.into_iter().map(|d| {
+                                small_button(
+                                    format!("txdelim-{}", d.label()),
+                                    d.label(),
+                                    self.settings.tx_delimiter == d,
+                                    true,
+                                    t,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.settings.tx_delimiter = d;
+                                    save_settings(&this.settings);
+                                    cx.notify();
+                                }))
+                            })),
+                    ),
             )
     }
 
@@ -2626,9 +2663,9 @@ impl Render for MainView {
                             .h_full()
                             .flex()
                             .flex_col()
+                            .child(self.render_composer(cx))
                             .child(self.render_log_toolbar(cx))
-                            .child(self.render_log_viewport(cx))
-                            .child(self.render_composer(cx)),
+                            .child(self.render_log_viewport(cx)),
                     ),
             )
             .children(self.render_dropdown_overlay(cx))
