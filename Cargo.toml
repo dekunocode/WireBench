@@ -1,0 +1,40 @@
+[package]
+name = "wirebench"
+version = "0.1.0"
+edition = "2024"
+authors = ["dekunocode"]
+license = "MIT"
+description = "Fast native Windows Serial / TCP / VISA communication monitor built with Rust and GPUI"
+readme = "README.md"
+
+[dependencies]
+async-channel = "2.5"
+chrono = { version = "0.4", features = ["serde"] }
+encoding_rs = "0.8"
+gpui = "0.3.0"
+gpui_platform = "0.3.0"
+libloading = "0.8"
+raw-window-handle = "0.6"
+rfd = "0.18"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serialport = { version = "4.7", default-features = false }
+unicode-segmentation = "1"
+
+[dependencies.windows]
+version = "0.62"
+features = [
+  "Win32_Devices_DeviceAndDriverInstallation",
+  "Win32_Foundation",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Registry",
+  "Win32_UI_WindowsAndMessaging",
+]
+
+[build-dependencies]
+embed-resource = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

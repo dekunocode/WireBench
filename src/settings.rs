@@ -1,0 +1,181 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::protocol::{ReceiveDelimiterMode, TextEncoding, TxDelimiter, ViewMode};
+use crate::transport::CommMode;
+use crate::transport::serial::{SerialFlowControl, SerialParity, SerialStopBits};
+use crate::ui::theme::ThemeMode;
+
+pub const MIN_WINDOW_WIDTH: f32 = 960.0;
+pub const MIN_WINDOW_HEIGHT: f32 = 620.0;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct StoredWindowBounds {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub maximized: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct AppSettings {
+    pub mode: CommMode,
+    pub theme: ThemeMode,
+
+    // Serial
+    pub serial_port: String,
+    pub serial_baud_rate: u32,
+    pub serial_parity: SerialParity,
+    pub serial_data_bits: u8,
+    pub serial_stop_bits: SerialStopBits,
+    pub serial_flow_control: SerialFlowControl,
+    pub serial_dtr_enable: bool,
+    pub serial_rts_enable: bool,
+
+    // TCP
+    pub tcp_host: String,
+    pub tcp_port: u16,
+
+    // VISA
+    pub visa_resource: String,
+    pub visa_timeout_ms: u32,
+    pub visa_read_after_send: bool,
+    pub visa_dll_path: String,
+    pub visa_use_mock: bool,
+
+    // Protocol & Display
+    pub encoding: TextEncoding,
+    pub view_mode: ViewMode,
+    pub rx_delimiter: ReceiveDelimiterMode,
+    pub tx_delimiter: TxDelimiter,
+    pub show_delimiter_tags: bool,
+    pub auto_scroll: bool,
+
+    // Window
+    pub window_bounds: Option<StoredWindowBounds>,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            mode: CommMode::Serial,
+            theme: ThemeMode::Dark,
+            serial_port: String::new(),
+            serial_baud_rate: 115_200,
+            serial_parity: SerialParity::None,
+            serial_data_bits: 8,
+            serial_stop_bits: SerialStopBits::One,
+            serial_flow_control: SerialFlowControl::None,
+            serial_dtr_enable: true,
+            serial_rts_enable: true,
+            tcp_host: "127.0.0.1".into(),
+            tcp_port: 23,
+            visa_resource: String::new(),
+            visa_timeout_ms: 2000,
+            visa_read_after_send: true,
+            visa_dll_path: String::new(),
+            visa_use_mock: false,
+            encoding: TextEncoding::Utf8,
+            view_mode: ViewMode::Text,
+            rx_delimiter: ReceiveDelimiterMode::Auto,
+            tx_delimiter: TxDelimiter::CrLf,
+            show_delimiter_tags: true,
+            auto_scroll: true,
+            window_bounds: None,
+        }
+    }
+}
+
+pub fn default_settings_path() -> PathBuf {
+    let base = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("WireBench").join("settings.json")
+}
+
+pub fn load_settings_from(path: &Path) -> AppSettings {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return AppSettings::default();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+pub fn save_settings_to(path: &Path, settings: &AppSettings) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("Failed to create settings dir: {e}"))?;
+    }
+    let json = serde_json::to_string_pretty(settings)
+        .map_err(|e| format!("Failed to serialize settings: {e}"))?;
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, json).map_err(|e| format!("Failed to write temp settings: {e}"))?;
+    fs::rename(&tmp, path).or_else(|_| {
+        let _ = fs::remove_file(path);
+        fs::rename(&tmp, path).map_err(|e| format!("Failed to commit settings: {e}"))
+    })
+}
+
+pub fn load_settings() -> AppSettings {
+    load_settings_from(&default_settings_path())
+}
+
+pub fn save_settings(settings: &AppSettings) {
+    let _ = save_settings_to(&default_settings_path(), settings);
+}
+
+pub fn resolve_window_bounds(
+    stored: Option<StoredWindowBounds>,
+    displays: &[(f32, f32, f32, f32)],
+) -> Option<StoredWindowBounds> {
+    let mut b = stored?;
+    if !b.x.is_finite() || !b.y.is_finite() || !b.width.is_finite() || !b.height.is_finite() {
+        return None;
+    }
+    b.width = b.width.max(MIN_WINDOW_WIDTH);
+    b.height = b.height.max(MIN_WINDOW_HEIGHT);
+    if displays.is_empty() {
+        return Some(b);
+    }
+    let cx = b.x + b.width * 0.5;
+    let cy = b.y + b.height * 0.5;
+    let visible = displays
+        .iter()
+        .any(|&(dx, dy, dw, dh)| cx >= dx && cx <= dx + dw && cy >= dy && cy <= dy + dh);
+    if visible { Some(b) } else { None }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_roundtrip_json() {
+        let dir = std::env::temp_dir().join(format!("wirebench_test_{}", std::process::id()));
+        let path = dir.join("settings.json");
+        let mut s = AppSettings::default();
+        s.tcp_host = "192.168.1.50".into();
+        s.tcp_port = 5025;
+        s.visa_dll_path = r"C:\custom\visa64.dll".into();
+        s.theme = ThemeMode::Light;
+        s.encoding = TextEncoding::ShiftJis;
+        save_settings_to(&path, &s).unwrap();
+
+        let loaded = load_settings_from(&path);
+        assert_eq!(loaded, s);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invalid_json_falls_back_to_default() {
+        let dir = std::env::temp_dir().join(format!("wirebench_bad_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("settings.json");
+        fs::write(&path, "{not valid json").unwrap();
+        let loaded = load_settings_from(&path);
+        assert_eq!(loaded, AppSettings::default());
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
