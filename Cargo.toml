@@ -2,7 +2,7 @@
 name = "wirebench"
 version = "0.1.0"
 edition = "2024"
-authors = ["dekunocode"]
+authors = ["deku"]
 license = "MIT"
 description = "Fast native Windows Serial / TCP / VISA communication monitor built with Rust and GPUI"
 readme = "README.md"

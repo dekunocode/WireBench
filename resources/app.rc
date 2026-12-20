@@ -16,11 +16,11 @@ BEGIN
     BEGIN
         BLOCK "040904B0"
         BEGIN
-            VALUE "CompanyName", "dekunocode"
+            VALUE "CompanyName", "deku"
             VALUE "FileDescription", "WireBench - Serial / TCP / VISA Communication Monitor"
             VALUE "FileVersion", "0.1.0.0"
             VALUE "InternalName", "wirebench.exe"
-            VALUE "LegalCopyright", "Copyright (c) 2026 dekunocode"
+            VALUE "LegalCopyright", "Copyright (c) 2026 deku"
             VALUE "OriginalFilename", "wirebench.exe"
             VALUE "ProductName", "WireBench"
             VALUE "ProductVersion", "0.1.0.0"
