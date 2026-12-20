@@ -57,6 +57,12 @@
 
 ---
 
+## ダウンロード（Windows x64）
+
+[Releases](https://github.com/dekunocode/WireBench/releases) から `wirebench.exe` をダウンロードして、そのまま起動できます（インストール不要の単一実行ファイル）。
+
+---
+
 ## ビルド・テスト・実行
 
 ```powershell
