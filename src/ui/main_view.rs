@@ -1,0 +1,2613 @@
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_channel::{Receiver, Sender};
+use gpui::{
+    Context, Entity, FontWeight, Hsla, MouseButton, ScrollStrategy, SharedString, Subscription,
+    Task, UniformListScrollHandle, Window, div, prelude::*, px, uniform_list,
+};
+
+use crate::protocol::{
+    LogCategory, LogEntry, ReceiveDelimiterMode, ReceiveFrameAssembler, TextEncoding, TxDelimiter,
+    ViewMode, is_scpi_query, parse_hex_bytes, parse_idn_display_name, parse_mixed_text, to_hex,
+};
+use crate::settings::{AppSettings, StoredWindowBounds, save_settings};
+use crate::transport::serial::{
+    BAUD_RATES, DATA_BITS_OPTIONS, SerialConfig, SerialConnection, SerialFlowControl, SerialParity,
+    SerialPortEntry, SerialStopBits, list_serial_ports,
+};
+use crate::transport::tcp::TcpConnection;
+use crate::transport::visa::{
+    VISA_TIMEOUT_OPTIONS, VisaBackend, VisaDllStatus, VisaError, VisaSession, create_visa_backend,
+};
+use crate::transport::{CommMode, TransportEvent};
+use crate::ui::text_input::{TextInput, TextInputEvent};
+use crate::ui::theme::Theme;
+use crate::win32::{HwndHandle, extract_hwnd};
+
+const MAX_LOG_ENTRIES: usize = 2000;
+const MAX_HISTORY_ENTRIES: usize = 100;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveDropdown {
+    SerialPort,
+    SerialBaud,
+    VisaResource,
+}
+
+enum ActiveConnection {
+    None,
+    Serial(SerialConnection),
+    Tcp(TcpConnection),
+    Visa {
+        resource: String,
+        session: Arc<Mutex<Option<Box<dyn VisaSession>>>>,
+    },
+}
+
+pub struct MainView {
+    settings: AppSettings,
+    theme: Theme,
+    main_hwnd: Option<HwndHandle>,
+
+    // Transport & VISA state
+    connection: ActiveConnection,
+    visa_backend: Arc<dyn VisaBackend>,
+    visa_status: VisaDllStatus,
+    visa_resources: Vec<String>,
+    visa_idn_name: Option<String>,
+    visa_busy: bool,
+    serial_ports: Vec<SerialPortEntry>,
+
+    // Event pump & frame assembler
+    transport_tx: Sender<TransportEvent>,
+    frame_assembler: ReceiveFrameAssembler,
+    flush_generation: u64,
+    _pump_task: Task<()>,
+
+    // Counters
+    rx_bytes: u64,
+    tx_bytes: u64,
+
+    // Logs & filtering
+    all_logs: VecDeque<LogEntry>,
+    visible_indices: Vec<usize>,
+    filter_rx: bool,
+    filter_tx: bool,
+    filter_sys: bool,
+    filter_err: bool,
+    log_scroll: UniformListScrollHandle,
+
+    // Inputs & history
+    tcp_host_input: Entity<TextInput>,
+    tcp_port_input: Entity<TextInput>,
+    visa_resource_input: Entity<TextInput>,
+    search_input: Entity<TextInput>,
+    composer_input: Entity<TextInput>,
+    history: Vec<String>,
+    history_index: usize,
+    _subscriptions: Vec<Subscription>,
+
+    // UI overlays & modal guard
+    active_dropdown: Option<ActiveDropdown>,
+    is_dialog_open: bool,
+}
+
+impl MainView {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>, settings: AppSettings) -> Self {
+        let theme = settings.theme.to_theme();
+        let main_hwnd = extract_hwnd(window);
+
+        let tcp_host_input = cx.new(|cx| {
+            TextInput::new(
+                "tcp-host-input",
+                "127.0.0.1",
+                settings.tcp_host.clone(),
+                30.0,
+                true,
+                theme,
+                cx,
+            )
+        });
+        let tcp_port_input = cx.new(|cx| {
+            TextInput::new(
+                "tcp-port-input",
+                "23",
+                settings.tcp_port.to_string(),
+                30.0,
+                true,
+                theme,
+                cx,
+            )
+        });
+        let visa_resource_input = cx.new(|cx| {
+            TextInput::new(
+                "visa-resource-input",
+                "TCPIP0::192.168.1.10::inst0::INSTR",
+                settings.visa_resource.clone(),
+                30.0,
+                true,
+                theme,
+                cx,
+            )
+        });
+        let search_input = cx.new(|cx| {
+            TextInput::new(
+                "log-search-input",
+                "Search logs...",
+                "",
+                28.0,
+                false,
+                theme,
+                cx,
+            )
+        });
+        let composer_placeholder = if settings.view_mode == ViewMode::Hex {
+            "Hex bytes e.g. 02 41 03 0xFF (Enter to send)"
+        } else {
+            "Command or [STX]DATA[ETX] (Enter to send, Up/Down for history)"
+        };
+        let composer_input = cx.new(|cx| {
+            TextInput::new(
+                "composer-input",
+                composer_placeholder,
+                "",
+                34.0,
+                true,
+                theme,
+                cx,
+            )
+        });
+
+        let mut subscriptions = Vec::new();
+        subscriptions.push(cx.subscribe(
+            &search_input,
+            |this, _, ev: &TextInputEvent, cx| {
+                if matches!(ev, TextInputEvent::Changed) {
+                    this.rebuild_visible_logs(cx);
+                } else if matches!(ev, TextInputEvent::Escape) {
+                    this.search_input.update(cx, |inp, cx| inp.clear(cx));
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe(
+            &composer_input,
+            |this, _, ev: &TextInputEvent, cx| match ev {
+                TextInputEvent::Submit => this.send_composer_command(cx),
+                TextInputEvent::HistoryUp => this.navigate_history(-1, cx),
+                TextInputEvent::HistoryDown => this.navigate_history(1, cx),
+                _ => {}
+            },
+        ));
+        subscriptions.push(cx.subscribe(
+            &tcp_host_input,
+            |this, _, ev: &TextInputEvent, cx| {
+                if matches!(ev, TextInputEvent::Changed) {
+                    this.settings.tcp_host = this.tcp_host_input.read(cx).text().to_string();
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe(
+            &tcp_port_input,
+            |this, _, ev: &TextInputEvent, cx| {
+                if matches!(ev, TextInputEvent::Changed)
+                    && let Ok(p) = this.tcp_port_input.read(cx).text().trim().parse::<u16>()
+                {
+                    this.settings.tcp_port = p;
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe(
+            &visa_resource_input,
+            |this, _, ev: &TextInputEvent, cx| {
+                if matches!(ev, TextInputEvent::Changed) {
+                    this.settings.visa_resource =
+                        this.visa_resource_input.read(cx).text().to_string();
+                }
+            },
+        ));
+
+        let (transport_tx, transport_rx) = async_channel::unbounded();
+        let pump_task = Self::spawn_event_pump(transport_rx, cx);
+
+        let visa_backend: Arc<dyn VisaBackend> = Arc::from(create_visa_backend(
+            settings.visa_use_mock,
+            &settings.visa_dll_path,
+        ));
+        let visa_status = visa_backend.status();
+
+        let mut view = Self {
+            settings,
+            theme,
+            main_hwnd,
+            connection: ActiveConnection::None,
+            visa_backend,
+            visa_status,
+            visa_resources: Vec::new(),
+            visa_idn_name: None,
+            visa_busy: false,
+            serial_ports: Vec::new(),
+            transport_tx,
+            frame_assembler: ReceiveFrameAssembler::default(),
+            flush_generation: 0,
+            _pump_task: pump_task,
+            rx_bytes: 0,
+            tx_bytes: 0,
+            all_logs: VecDeque::with_capacity(MAX_LOG_ENTRIES),
+            visible_indices: Vec::new(),
+            filter_rx: true,
+            filter_tx: true,
+            filter_sys: true,
+            filter_err: true,
+            log_scroll: UniformListScrollHandle::new(),
+            tcp_host_input,
+            tcp_port_input,
+            visa_resource_input,
+            search_input,
+            composer_input,
+            history: Vec::new(),
+            history_index: 0,
+            _subscriptions: subscriptions,
+            active_dropdown: None,
+            is_dialog_open: false,
+        };
+
+        view.append_log(
+            LogCategory::System,
+            format!("WireBench ready — VISA: {}", view.visa_status.detail_text()),
+            cx,
+        );
+        view.refresh_serial_ports(cx);
+        if view.settings.mode == CommMode::Visa {
+            view.refresh_visa_resources(cx);
+        }
+        view
+    }
+
+    fn spawn_event_pump(
+        rx: Receiver<TransportEvent>,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            while let Ok(evt) = rx.recv().await {
+                let mut batch = vec![evt];
+                while let Ok(more) = rx.try_recv() {
+                    batch.push(more);
+                    if batch.len() >= 64 {
+                        break;
+                    }
+                }
+                let ok = this.update(cx, |view, cx| {
+                    for event in batch {
+                        view.handle_transport_event(event, cx);
+                    }
+                });
+                if ok.is_err() {
+                    break;
+                }
+            }
+        })
+    }
+
+    pub fn shutdown_and_save(&mut self, bounds: StoredWindowBounds) {
+        self.connection = ActiveConnection::None;
+        self.settings.window_bounds = Some(bounds);
+        save_settings(&self.settings);
+    }
+
+    fn is_connected(&self) -> bool {
+        !matches!(self.connection, ActiveConnection::None)
+    }
+
+    fn connection_label(&self) -> String {
+        match &self.connection {
+            ActiveConnection::None => "Disconnected".into(),
+            ActiveConnection::Serial(_) => format!(
+                "{} @ {}",
+                self.settings.serial_port, self.settings.serial_baud_rate
+            ),
+            ActiveConnection::Tcp(conn) => conn.endpoint().to_string(),
+            ActiveConnection::Visa { resource, .. } => resource.clone(),
+        }
+    }
+
+    fn handle_transport_event(&mut self, event: TransportEvent, cx: &mut Context<Self>) {
+        match event {
+            TransportEvent::Data(bytes) => {
+                self.rx_bytes = self.rx_bytes.saturating_add(bytes.len() as u64);
+                self.process_received_bytes(&bytes, cx);
+            }
+            TransportEvent::Error(msg) => {
+                self.append_log(LogCategory::Error, msg, cx);
+            }
+            TransportEvent::Disconnected(msg) => {
+                self.flush_pending_frame(cx);
+                self.connection = ActiveConnection::None;
+                self.visa_idn_name = None;
+                self.sync_input_disabled_states(cx);
+                self.append_log(LogCategory::System, msg, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn process_received_bytes(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
+        if self.settings.view_mode == ViewMode::Hex {
+            self.append_log(LogCategory::Receive, to_hex(bytes), cx);
+            return;
+        }
+
+        let mode = self.settings.rx_delimiter;
+        let frames = self.frame_assembler.append(bytes, mode);
+        if self.frame_assembler.was_trimmed {
+            self.frame_assembler.was_trimmed = false;
+            self.append_log(
+                LogCategory::Error,
+                "RX frame buffer exceeded 256 KiB; oldest bytes were trimmed.",
+                cx,
+            );
+        }
+        for frame in frames {
+            self.emit_received_frame(&frame.payload, frame.delimiter_tag, cx);
+        }
+
+        if self.frame_assembler.has_pending() && mode == ReceiveDelimiterMode::Auto {
+            self.schedule_auto_frame_flush(cx);
+        }
+    }
+
+    fn schedule_auto_frame_flush(&mut self, cx: &mut Context<Self>) {
+        self.flush_generation = self.flush_generation.wrapping_add(1);
+        let flush_gen = self.flush_generation;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(200))
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.flush_generation == flush_gen {
+                    view.flush_pending_frame(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn flush_pending_frame(&mut self, cx: &mut Context<Self>) {
+        if let Some(frame) = self.frame_assembler.flush_pending(self.settings.rx_delimiter) {
+            self.emit_received_frame(&frame.payload, frame.delimiter_tag, cx);
+        }
+    }
+
+    fn emit_received_frame(&mut self, payload: &[u8], tag: &str, cx: &mut Context<Self>) {
+        let mut text = self.settings.encoding.decode(payload);
+        if self.settings.show_delimiter_tags && !tag.is_empty() {
+            text.push_str(tag);
+        }
+        self.append_log(LogCategory::Receive, text, cx);
+    }
+
+    fn append_log(&mut self, category: LogCategory, message: impl Into<String>, cx: &mut Context<Self>) {
+        let entry = LogEntry::new(category, message);
+        let popped = self.all_logs.len() >= MAX_LOG_ENTRIES;
+        if popped {
+            self.all_logs.pop_front();
+        }
+        self.all_logs.push_back(entry);
+
+        if popped {
+            self.rebuild_visible_logs(cx);
+        } else {
+            let idx = self.all_logs.len() - 1;
+            let query = self.search_input.read(cx).text().to_ascii_lowercase();
+            if self.matches_filters(&self.all_logs[idx], &query) {
+                self.visible_indices.push(idx);
+                if self.settings.auto_scroll && !self.visible_indices.is_empty() {
+                    self.log_scroll.scroll_to_item(
+                        self.visible_indices.len() - 1,
+                        ScrollStrategy::Bottom,
+                    );
+                }
+            }
+            cx.notify();
+        }
+    }
+
+    fn matches_filters(&self, entry: &LogEntry, query_lower: &str) -> bool {
+        let cat_ok = match entry.category {
+            LogCategory::Receive => self.filter_rx,
+            LogCategory::Transmit => self.filter_tx,
+            LogCategory::System => self.filter_sys,
+            LogCategory::Error => self.filter_err,
+        };
+        if !cat_ok {
+            return false;
+        }
+        if query_lower.is_empty() {
+            return true;
+        }
+        entry.message.to_ascii_lowercase().contains(query_lower)
+            || entry.category.label().to_ascii_lowercase().contains(query_lower)
+    }
+
+    fn rebuild_visible_logs(&mut self, cx: &mut Context<Self>) {
+        let query = self.search_input.read(cx).text().to_ascii_lowercase();
+        self.visible_indices.clear();
+        for (idx, entry) in self.all_logs.iter().enumerate() {
+            if self.matches_filters(entry, &query) {
+                self.visible_indices.push(idx);
+            }
+        }
+        if self.settings.auto_scroll && !self.visible_indices.is_empty() {
+            self.log_scroll
+                .scroll_to_item(self.visible_indices.len() - 1, ScrollStrategy::Bottom);
+        }
+        cx.notify();
+    }
+
+    fn sync_input_disabled_states(&self, cx: &mut Context<Self>) {
+        let connected = self.is_connected();
+        self.tcp_host_input
+            .update(cx, |inp, cx| inp.set_disabled(connected, cx));
+        self.tcp_port_input
+            .update(cx, |inp, cx| inp.set_disabled(connected, cx));
+        self.visa_resource_input
+            .update(cx, |inp, cx| inp.set_disabled(connected, cx));
+    }
+
+    fn set_mode(&mut self, mode: CommMode, cx: &mut Context<Self>) {
+        if self.is_connected() || self.settings.mode == mode {
+            return;
+        }
+        self.active_dropdown = None;
+        self.frame_assembler.clear();
+        self.settings.mode = mode;
+        save_settings(&self.settings);
+        if mode == CommMode::Serial && self.serial_ports.is_empty() {
+            self.refresh_serial_ports(cx);
+        } else if mode == CommMode::Visa && self.visa_resources.is_empty() {
+            self.refresh_visa_resources(cx);
+        }
+        cx.notify();
+    }
+
+    fn toggle_theme(&mut self, cx: &mut Context<Self>) {
+        self.settings.theme = self.settings.theme.toggle();
+        self.theme = self.settings.theme.to_theme();
+        let theme = self.theme;
+        self.tcp_host_input.update(cx, |i, cx| i.set_theme(theme, cx));
+        self.tcp_port_input.update(cx, |i, cx| i.set_theme(theme, cx));
+        self.visa_resource_input
+            .update(cx, |i, cx| i.set_theme(theme, cx));
+        self.search_input.update(cx, |i, cx| i.set_theme(theme, cx));
+        self.composer_input.update(cx, |i, cx| i.set_theme(theme, cx));
+        save_settings(&self.settings);
+        cx.notify();
+    }
+
+    fn set_view_mode(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
+        self.settings.view_mode = mode;
+        let placeholder = if mode == ViewMode::Hex {
+            "Hex bytes e.g. 02 41 03 0xFF (Enter to send)"
+        } else {
+            "Command or [STX]DATA[ETX] (Enter to send, Up/Down for history)"
+        };
+        self.composer_input
+            .update(cx, |i, cx| i.set_placeholder(placeholder, cx));
+        save_settings(&self.settings);
+        cx.notify();
+    }
+
+    fn refresh_serial_ports(&mut self, cx: &mut Context<Self>) {
+        let (tx, rx) = async_channel::bounded(1);
+        let _ = std::thread::Builder::new()
+            .name("serial-discover".into())
+            .spawn(move || {
+                let _ = tx.send_blocking(list_serial_ports());
+            });
+
+        cx.spawn(async move |this, cx| {
+            if let Ok(ports) = rx.recv().await {
+                let _ = this.update(cx, |view, cx| {
+                    view.serial_ports = ports;
+                    if (view.settings.serial_port.is_empty()
+                        || !view
+                            .serial_ports
+                            .iter()
+                            .any(|p| p.port_name == view.settings.serial_port))
+                        && let Some(first) = view.serial_ports.first()
+                    {
+                        view.settings.serial_port = first.port_name.clone();
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn reload_visa_backend(&mut self, cx: &mut Context<Self>) {
+        if self.is_connected() && self.settings.mode == CommMode::Visa {
+            self.disconnect(cx);
+        }
+        let use_mock = self.settings.visa_use_mock;
+        let custom_path = self.settings.visa_dll_path.clone();
+        self.visa_backend = Arc::from(create_visa_backend(use_mock, &custom_path));
+        self.visa_status = self.visa_backend.status();
+        self.visa_resources.clear();
+        self.visa_idn_name = None;
+        save_settings(&self.settings);
+        self.append_log(
+            LogCategory::System,
+            format!("VISA backend updated — {}", self.visa_status.detail_text()),
+            cx,
+        );
+        self.refresh_visa_resources(cx);
+        cx.notify();
+    }
+
+    fn refresh_visa_resources(&mut self, cx: &mut Context<Self>) {
+        if self.visa_busy {
+            return;
+        }
+        let backend = Arc::clone(&self.visa_backend);
+        if !backend.status().is_available() {
+            self.visa_resources.clear();
+            cx.notify();
+            return;
+        }
+
+        self.visa_busy = true;
+        cx.notify();
+
+        let (tx, rx) = async_channel::bounded(1);
+        let _ = std::thread::Builder::new()
+            .name("visa-discover".into())
+            .spawn(move || {
+                let _ = tx.send_blocking(backend.find_resources());
+            });
+
+        cx.spawn(async move |this, cx| {
+            let res = rx.recv().await;
+            let _ = this.update(cx, |view, cx| {
+                view.visa_busy = false;
+                match res {
+                    Ok(Ok(list)) => {
+                        let count = list.len();
+                        view.visa_resources = list;
+                        if view.settings.visa_resource.is_empty()
+                            && let Some(first) = view.visa_resources.first()
+                        {
+                            view.settings.visa_resource = first.clone();
+                            let first_clone = first.clone();
+                            view.visa_resource_input
+                                .update(cx, |inp, cx| inp.set_text(first_clone, cx));
+                        }
+                        view.append_log(
+                            LogCategory::System,
+                            format!("VISA scan complete: {count} resource(s) found."),
+                            cx,
+                        );
+                    }
+                    Ok(Err(err)) => {
+                        view.append_log(LogCategory::Error, err.to_string(), cx);
+                    }
+                    Err(_) => {
+                        view.append_log(
+                            LogCategory::Error,
+                            "VISA discovery worker terminated unexpectedly.",
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn browse_visa_dll(&mut self, cx: &mut Context<Self>) {
+        if self.is_dialog_open || self.is_connected() {
+            return;
+        }
+        self.active_dropdown = None;
+        self.is_dialog_open = true;
+        cx.notify();
+
+        let mut dialog = rfd::AsyncFileDialog::new()
+            .set_title("Select VISA DLL (visa64.dll)")
+            .add_filter("VISA Dynamic Library", &["dll"]);
+        if let Some(hwnd) = self.main_hwnd.as_ref() {
+            dialog = dialog.set_parent(hwnd);
+        }
+
+        cx.spawn(async move |this, cx| {
+            let picked = dialog.pick_file().await.map(|h| h.path().to_path_buf());
+            let _ = this.update(cx, |view, cx| {
+                view.is_dialog_open = false;
+                if let Some(path) = picked {
+                    view.settings.visa_dll_path = path.to_string_lossy().into_owned();
+                    view.settings.visa_use_mock = false;
+                    view.reload_visa_backend(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn save_logs_dialog(&mut self, cx: &mut Context<Self>) {
+        if self.is_dialog_open {
+            return;
+        }
+        self.active_dropdown = None;
+        self.is_dialog_open = true;
+        cx.notify();
+
+        let snapshot: String = self
+            .visible_indices
+            .iter()
+            .filter_map(|&i| self.all_logs.get(i))
+            .map(LogEntry::to_display_line)
+            .collect::<Vec<_>>()
+            .join("\r\n");
+
+        let default_name = format!(
+            "wirebench_{}.log",
+            chrono::Local::now().format("%Y%m%d_%H%M%S")
+        );
+        let mut dialog = rfd::AsyncFileDialog::new()
+            .set_title("Save Communication Log")
+            .set_file_name(default_name)
+            .add_filter("Log / Text", &["log", "txt"]);
+        if let Some(hwnd) = self.main_hwnd.as_ref() {
+            dialog = dialog.set_parent(hwnd);
+        }
+
+        cx.spawn(async move |this, cx| {
+            let picked = dialog.save_file().await.map(|h| h.path().to_path_buf());
+            let write_result = picked.map(|path| {
+                let res = std::fs::write(&path, snapshot.as_bytes())
+                    .map_err(|e| format!("Failed to save log: {e}"));
+                (path, res)
+            });
+
+            let _ = this.update(cx, |view, cx| {
+                view.is_dialog_open = false;
+                if let Some((path, res)) = write_result {
+                    match res {
+                        Ok(()) => view.append_log(
+                            LogCategory::System,
+                            format!("Saved log to {}", path.display()),
+                            cx,
+                        ),
+                        Err(err) => view.append_log(LogCategory::Error, err, cx),
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn toggle_connect(&mut self, cx: &mut Context<Self>) {
+        if self.is_connected() {
+            self.disconnect(cx);
+        } else {
+            self.connect(cx);
+        }
+    }
+
+    fn connect(&mut self, cx: &mut Context<Self>) {
+        self.active_dropdown = None;
+        self.frame_assembler.clear();
+        self.rx_bytes = 0;
+        self.tx_bytes = 0;
+        self.visa_idn_name = None;
+
+        match self.settings.mode {
+            CommMode::Serial => {
+                let cfg = SerialConfig {
+                    port_name: self.settings.serial_port.clone(),
+                    baud_rate: self.settings.serial_baud_rate,
+                    parity: self.settings.serial_parity,
+                    data_bits: self.settings.serial_data_bits,
+                    stop_bits: self.settings.serial_stop_bits,
+                    flow_control: self.settings.serial_flow_control,
+                    dtr_enable: self.settings.serial_dtr_enable,
+                    rts_enable: self.settings.serial_rts_enable,
+                };
+                match SerialConnection::open(&cfg, self.transport_tx.clone()) {
+                    Ok(conn) => {
+                        self.connection = ActiveConnection::Serial(conn);
+                        self.sync_input_disabled_states(cx);
+                        save_settings(&self.settings);
+                        self.append_log(
+                            LogCategory::System,
+                            format!(
+                                "Connected Serial {} ({} {}-{}-{}, Flow: {})",
+                                cfg.port_name,
+                                cfg.baud_rate,
+                                cfg.data_bits,
+                                cfg.parity.label(),
+                                cfg.stop_bits.label(),
+                                cfg.flow_control.label()
+                            ),
+                            cx,
+                        );
+                    }
+                    Err(err) => self.append_log(LogCategory::Error, err, cx),
+                }
+            }
+            CommMode::Tcp => {
+                let host = self.tcp_host_input.read(cx).text().trim().to_string();
+                let port_str = self.tcp_port_input.read(cx).text().trim().to_string();
+                let Ok(port) = port_str.parse::<u16>() else {
+                    self.append_log(
+                        LogCategory::Error,
+                        format!("Invalid TCP port: '{port_str}'"),
+                        cx,
+                    );
+                    return;
+                };
+                self.settings.tcp_host = host.clone();
+                self.settings.tcp_port = port;
+                let tx_evt = self.transport_tx.clone();
+                let (res_tx, res_rx) = async_channel::bounded(1);
+                let _ = std::thread::Builder::new()
+                    .name("tcp-connect".into())
+                    .spawn(move || {
+                        let res = TcpConnection::connect(&host, port, Duration::from_secs(5), tx_evt);
+                        let _ = res_tx.send_blocking(res);
+                    });
+
+                self.append_log(
+                    LogCategory::System,
+                    format!(
+                        "Connecting TCP {}:{}...",
+                        self.settings.tcp_host, self.settings.tcp_port
+                    ),
+                    cx,
+                );
+                cx.spawn(async move |this, cx| {
+                    let outcome = res_rx.recv().await;
+                    let _ = this.update(cx, |view, cx| {
+                        match outcome {
+                            Ok(Ok(conn)) => {
+                                let ep = conn.endpoint().to_string();
+                                view.connection = ActiveConnection::Tcp(conn);
+                                view.sync_input_disabled_states(cx);
+                                save_settings(&view.settings);
+                                view.append_log(
+                                    LogCategory::System,
+                                    format!("Connected TCP {ep}"),
+                                    cx,
+                                );
+                            }
+                            Ok(Err(err)) => view.append_log(LogCategory::Error, err, cx),
+                            Err(_) => view.append_log(
+                                LogCategory::Error,
+                                "TCP connect worker failed.",
+                                cx,
+                            ),
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            CommMode::Visa => {
+                if self.visa_busy {
+                    return;
+                }
+                let resource = self
+                    .visa_resource_input
+                    .read(cx)
+                    .text()
+                    .trim()
+                    .to_string();
+                self.settings.visa_resource = resource.clone();
+                let timeout_ms = self.settings.visa_timeout_ms;
+                let backend = Arc::clone(&self.visa_backend);
+
+                self.visa_busy = true;
+                cx.notify();
+
+                let (res_tx, res_rx) = async_channel::bounded(1);
+                let _ = std::thread::Builder::new()
+                    .name("visa-open".into())
+                    .spawn(move || {
+                        let _ = res_tx.send_blocking(backend.open(&resource, timeout_ms));
+                    });
+
+                cx.spawn(async move |this, cx| {
+                    let outcome = res_rx.recv().await;
+                    let _ = this.update(cx, |view, cx| {
+                        view.visa_busy = false;
+                        match outcome {
+                            Ok(Ok(session)) => {
+                                let rsrc = session.resource().to_string();
+                                view.connection = ActiveConnection::Visa {
+                                    resource: rsrc.clone(),
+                                    session: Arc::new(Mutex::new(Some(session))),
+                                };
+                                view.sync_input_disabled_states(cx);
+                                save_settings(&view.settings);
+                                view.append_log(
+                                    LogCategory::System,
+                                    format!(
+                                        "Connected VISA {rsrc} (timeout {} ms; no auto-read on connect)",
+                                        view.settings.visa_timeout_ms
+                                    ),
+                                    cx,
+                                );
+                            }
+                            Ok(Err(err)) => {
+                                view.append_log(LogCategory::Error, err.to_string(), cx);
+                            }
+                            Err(_) => {
+                                view.append_log(
+                                    LogCategory::Error,
+                                    "VISA open worker failed.",
+                                    cx,
+                                );
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+        }
+        cx.notify();
+    }
+
+    fn disconnect(&mut self, cx: &mut Context<Self>) {
+        self.flush_pending_frame(cx);
+        let label = self.connection_label();
+        self.connection = ActiveConnection::None;
+        self.visa_idn_name = None;
+        self.sync_input_disabled_states(cx);
+        self.append_log(LogCategory::System, format!("Disconnected ({label})"), cx);
+        cx.notify();
+    }
+
+    fn toggle_dtr(&mut self, cx: &mut Context<Self>) {
+        self.settings.serial_dtr_enable = !self.settings.serial_dtr_enable;
+        if let ActiveConnection::Serial(conn) = &self.connection
+            && let Err(e) = conn.set_dtr(self.settings.serial_dtr_enable)
+        {
+            self.append_log(LogCategory::Error, e, cx);
+        }
+        save_settings(&self.settings);
+        cx.notify();
+    }
+
+    fn toggle_rts(&mut self, cx: &mut Context<Self>) {
+        if self.settings.serial_flow_control == SerialFlowControl::Hardware {
+            return;
+        }
+        self.settings.serial_rts_enable = !self.settings.serial_rts_enable;
+        if let ActiveConnection::Serial(conn) = &self.connection
+            && let Err(e) = conn.set_rts(self.settings.serial_rts_enable)
+        {
+            self.append_log(LogCategory::Error, e, cx);
+        }
+        save_settings(&self.settings);
+        cx.notify();
+    }
+
+    fn navigate_history(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if self.history.is_empty() {
+            return;
+        }
+        let next = (self.history_index as isize + delta)
+            .clamp(0, self.history.len() as isize) as usize;
+        self.history_index = next;
+        let text = if next < self.history.len() {
+            self.history[next].clone()
+        } else {
+            String::new()
+        };
+        self.composer_input.update(cx, |inp, cx| inp.set_text(text, cx));
+    }
+
+    fn push_history(&mut self, cmd: &str) {
+        if cmd.is_empty() {
+            return;
+        }
+        if self.history.last().map(String::as_str) != Some(cmd) {
+            self.history.push(cmd.to_string());
+            if self.history.len() > MAX_HISTORY_ENTRIES {
+                self.history.remove(0);
+            }
+        }
+        self.history_index = self.history.len();
+    }
+
+    fn send_composer_command(&mut self, cx: &mut Context<Self>) {
+        let raw = self.composer_input.read(cx).text().to_string();
+        if raw.is_empty() && self.settings.tx_delimiter == TxDelimiter::None {
+            return;
+        }
+        self.push_history(&raw);
+        self.composer_input.update(cx, |inp, cx| inp.clear(cx));
+        self.send_payload_string(&raw, false, cx);
+    }
+
+    fn send_preset(&mut self, preset: &str, cx: &mut Context<Self>) {
+        if self.is_connected() {
+            self.push_history(preset);
+            self.send_payload_string(preset, false, cx);
+        } else {
+            self.composer_input
+                .update(cx, |inp, cx| inp.set_text(preset.to_string(), cx));
+        }
+    }
+
+    fn send_idn_check(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.connection, ActiveConnection::Visa { .. }) {
+            return;
+        }
+        self.send_payload_string("*IDN?", true, cx);
+    }
+
+    fn send_payload_string(&mut self, raw: &str, is_idn_check: bool, cx: &mut Context<Self>) {
+        if !self.is_connected() {
+            self.append_log(LogCategory::Error, "Not connected.", cx);
+            return;
+        }
+
+        let (payload, display_tx, is_hex_send) = if self.settings.view_mode == ViewMode::Hex && !is_idn_check
+        {
+            match parse_hex_bytes(raw) {
+                Ok(bytes) if !bytes.is_empty() => {
+                    let hex_str = to_hex(&bytes);
+                    (bytes, hex_str, true)
+                }
+                Ok(_) => return,
+                Err(err) => {
+                    self.append_log(LogCategory::Error, err, cx);
+                    return;
+                }
+            }
+        } else {
+            let mut bytes = parse_mixed_text(raw, self.settings.encoding);
+            bytes.extend_from_slice(self.settings.tx_delimiter.bytes());
+            let mut disp = raw.to_string();
+            if self.settings.show_delimiter_tags {
+                disp.push_str(self.settings.tx_delimiter.tag());
+            }
+            (bytes, disp, false)
+        };
+
+        match &self.connection {
+            ActiveConnection::None => {}
+            ActiveConnection::Serial(conn) => match conn.write(&payload) {
+                Ok(n) => {
+                    self.tx_bytes = self.tx_bytes.saturating_add(n as u64);
+                    self.append_log(LogCategory::Transmit, display_tx, cx);
+                }
+                Err(e) => self.append_log(LogCategory::Error, e, cx),
+            },
+            ActiveConnection::Tcp(conn) => match conn.write(&payload) {
+                Ok(n) => {
+                    self.tx_bytes = self.tx_bytes.saturating_add(n as u64);
+                    self.append_log(LogCategory::Transmit, display_tx, cx);
+                }
+                Err(e) => self.append_log(LogCategory::Error, e, cx),
+            },
+            ActiveConnection::Visa { session, .. } => {
+                if self.visa_busy {
+                    self.append_log(
+                        LogCategory::Error,
+                        "VISA I/O is busy; wait for current operation to finish.",
+                        cx,
+                    );
+                    return;
+                }
+                let read_after = is_idn_check
+                    || (!is_hex_send && self.settings.visa_read_after_send && is_scpi_query(raw));
+                let session_arc = Arc::clone(session);
+                self.visa_busy = true;
+                cx.notify();
+
+                let (res_tx, res_rx) = async_channel::bounded(1);
+                let payload_len = payload.len();
+                let _ = std::thread::Builder::new()
+                    .name("visa-io".into())
+                    .spawn(move || {
+                        let outcome = (|| -> Result<(usize, Option<Result<Vec<u8>, VisaError>>), VisaError> {
+                            let mut guard = session_arc
+                                .lock()
+                                .map_err(|_| VisaError::Io("VISA session lock poisoned".into()))?;
+                            let Some(sess) = guard.as_mut() else {
+                                return Err(VisaError::Io("VISA session closed".into()));
+                            };
+                            let written = sess.write(&payload)?;
+                            let read_res = if read_after { Some(sess.read()) } else { None };
+                            Ok((written.max(payload_len), read_res))
+                        })();
+                        let _ = res_tx.send_blocking(outcome);
+                    });
+
+                cx.spawn(async move |this, cx| {
+                    let res = res_rx.recv().await;
+                    let _ = this.update(cx, |view, cx| {
+                        view.visa_busy = false;
+                        match res {
+                            Ok(Ok((written, read_opt))) => {
+                                view.tx_bytes = view.tx_bytes.saturating_add(written as u64);
+                                view.append_log(LogCategory::Transmit, display_tx, cx);
+                                if let Some(read_res) = read_opt {
+                                    view.handle_visa_read_result(read_res, is_idn_check, cx);
+                                }
+                            }
+                            Ok(Err(err)) => {
+                                view.append_log(LogCategory::Error, err.to_string(), cx);
+                            }
+                            Err(_) => {
+                                view.append_log(
+                                    LogCategory::Error,
+                                    "VISA I/O worker terminated unexpectedly.",
+                                    cx,
+                                );
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
+    fn visa_manual_read(&mut self, cx: &mut Context<Self>) {
+        let ActiveConnection::Visa { session, .. } = &self.connection else {
+            return;
+        };
+        if self.visa_busy {
+            return;
+        }
+        let session_arc = Arc::clone(session);
+        self.visa_busy = true;
+        cx.notify();
+
+        let (res_tx, res_rx) = async_channel::bounded(1);
+        let _ = std::thread::Builder::new()
+            .name("visa-read".into())
+            .spawn(move || {
+                let outcome = match session_arc.lock() {
+                    Ok(mut guard) => match guard.as_mut() {
+                        Some(sess) => sess.read(),
+                        None => Err(VisaError::Io("VISA session closed".into())),
+                    },
+                    Err(_) => Err(VisaError::Io("VISA session lock poisoned".into())),
+                };
+                let _ = res_tx.send_blocking(outcome);
+            });
+
+        cx.spawn(async move |this, cx| {
+            let res = res_rx.recv().await;
+            let _ = this.update(cx, |view, cx| {
+                view.visa_busy = false;
+                match res {
+                    Ok(read_res) => view.handle_visa_read_result(read_res, false, cx),
+                    Err(_) => view.append_log(
+                        LogCategory::Error,
+                        "VISA read worker terminated unexpectedly.",
+                        cx,
+                    ),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn handle_visa_read_result(
+        &mut self,
+        result: Result<Vec<u8>, VisaError>,
+        parse_idn: bool,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
+            Ok(bytes) => {
+                self.rx_bytes = self.rx_bytes.saturating_add(bytes.len() as u64);
+                if parse_idn {
+                    let decoded = self.settings.encoding.decode(&bytes);
+                    if let Some(name) = parse_idn_display_name(&decoded) {
+                        self.visa_idn_name = Some(name.clone());
+                        self.append_log(
+                            LogCategory::System,
+                            format!("Instrument identified: {name}"),
+                            cx,
+                        );
+                    }
+                }
+                self.process_received_bytes(&bytes, cx);
+                // VISA responses are complete messages, so flush any trailing bytes immediately.
+                self.flush_pending_frame(cx);
+            }
+            Err(VisaError::Timeout) => {
+                // Timeout is non-fatal for VISA: keep the session open.
+                self.append_log(
+                    LogCategory::System,
+                    "VISA read timed out (no response; session remains open).",
+                    cx,
+                );
+            }
+            Err(err) => {
+                self.append_log(LogCategory::Error, err.to_string(), cx);
+            }
+        }
+    }
+
+    fn set_visa_timeout(&mut self, timeout_ms: u32, cx: &mut Context<Self>) {
+        self.settings.visa_timeout_ms = timeout_ms;
+        let err_msg = if let ActiveConnection::Visa { session, .. } = &self.connection {
+            session
+                .lock()
+                .ok()
+                .and_then(|mut guard| guard.as_mut().and_then(|s| s.set_timeout_ms(timeout_ms).err()))
+                .map(|e| e.to_string())
+        } else {
+            None
+        };
+        if let Some(msg) = err_msg {
+            self.append_log(LogCategory::Error, msg, cx);
+        }
+        save_settings(&self.settings);
+        cx.notify();
+    }
+
+    fn render_top_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let connected = self.is_connected();
+
+        div()
+            .w_full()
+            .h(px(46.0))
+            .px(px(14.0))
+            .bg(t.bar_bg)
+            .border_b_1()
+            .border_color(t.border)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .text_size(px(14.5))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(t.text_primary)
+                            .child("WireBench"),
+                    )
+                    .child(
+                        div()
+                            .px(px(7.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .bg(t.card_bg)
+                            .border_1()
+                            .border_color(t.border)
+                            .text_size(px(10.5))
+                            .text_color(t.text_muted)
+                            .child("Serial / TCP / VISA"),
+                    ),
+            )
+            .child(
+                // Mode switcher
+                div()
+                    .flex()
+                    .items_center()
+                    .p(px(2.0))
+                    .rounded(px(7.0))
+                    .bg(t.bg)
+                    .border_1()
+                    .border_color(t.border)
+                    .gap(px(2.0))
+                    .children(CommMode::ALL.into_iter().map(|mode| {
+                        let active = self.settings.mode == mode;
+                        let id = SharedString::from(format!("mode-{}", mode.label()));
+                        div()
+                            .id(id)
+                            .px(px(12.0))
+                            .py(px(4.0))
+                            .rounded(px(5.0))
+                            .text_size(px(12.0))
+                            .font_weight(if active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .bg(if active { t.accent } else { gpui::transparent_black() })
+                            .text_color(if active {
+                                t.accent_text
+                            } else if connected {
+                                t.text_muted
+                            } else {
+                                t.text_secondary
+                            })
+                            .when(!connected && !active, |el| {
+                                el.cursor_pointer().hover(move |s| s.bg(t.card_hover))
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_mode(mode, cx);
+                            }))
+                            .child(mode.label())
+                    })),
+            )
+            .child(
+                // Status pill + RX/TX counters + Theme toggle
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(9.0))
+                            .py(px(4.0))
+                            .rounded(px(99.0))
+                            .bg(if connected { t.success_bg } else { t.card_bg })
+                            .border_1()
+                            .border_color(if connected { t.success } else { t.border })
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .w(px(7.0))
+                                    .h(px(7.0))
+                                    .rounded(px(99.0))
+                                    .bg(if connected { t.success } else { t.text_muted }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if connected {
+                                        t.success
+                                    } else {
+                                        t.text_muted
+                                    })
+                                    .child(truncate_chars(&self.connection_label(), 28)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("counters-reset-btn")
+                            .flex_shrink_0()
+                            .px(px(8.0))
+                            .py(px(4.0))
+                            .rounded(px(6.0))
+                            .bg(t.card_bg)
+                            .border_1()
+                            .border_color(t.border)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(t.card_hover).border_color(t.border_hover))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.rx_bytes = 0;
+                                this.tx_bytes = 0;
+                                cx.notify();
+                            }))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .font_family("Consolas")
+                            .text_size(px(11.5))
+                            .child(
+                                div()
+                                    .text_color(t.rx_color)
+                                    .child(format!("RX {}", format_bytes(self.rx_bytes))),
+                            )
+                            .child(
+                                div()
+                                    .text_color(t.tx_color)
+                                    .child(format!("TX {}", format_bytes(self.tx_bytes))),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("theme-toggle-btn")
+                            .flex_shrink_0()
+                            .px(px(9.0))
+                            .py(px(4.0))
+                            .rounded(px(6.0))
+                            .bg(t.card_bg)
+                            .border_1()
+                            .border_color(t.border)
+                            .text_size(px(11.5))
+                            .text_color(t.text_secondary)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(t.card_hover).border_color(t.border_hover))
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_theme(cx)))
+                            .child(self.settings.theme.label()),
+                    ),
+            )
+    }
+
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let connected = self.is_connected();
+
+        let connect_btn = div()
+            .id("connect-toggle-btn")
+            .w_full()
+            .h(px(34.0))
+            .rounded(px(6.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(12.5))
+            .font_weight(FontWeight::SEMIBOLD)
+            .cursor_pointer()
+            .bg(if connected { t.danger_bg } else { t.accent })
+            .border_1()
+            .border_color(if connected { t.danger } else { t.accent })
+            .text_color(if connected { t.danger } else { t.accent_text })
+            .hover(move |s| {
+                if connected {
+                    s.bg(t.danger).text_color(t.accent_text)
+                } else {
+                    s.bg(t.accent_hover)
+                }
+            })
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_connect(cx)))
+            .child(if self.visa_busy && !connected {
+                "Connecting..."
+            } else if connected {
+                "Disconnect"
+            } else {
+                "Connect"
+            });
+
+        div()
+            .w(px(304.0))
+            .flex_shrink_0()
+            .h_full()
+            .bg(t.panel_bg)
+            .border_r_1()
+            .border_color(t.border)
+            .p(px(12.0))
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .overflow_hidden()
+            .child(match self.settings.mode {
+                CommMode::Serial => self.render_serial_panel(cx).into_any_element(),
+                CommMode::Tcp => self.render_tcp_panel(cx).into_any_element(),
+                CommMode::Visa => self.render_visa_panel(cx).into_any_element(),
+            })
+            .child(connect_btn)
+            .child(self.render_visa_status_card(cx))
+    }
+
+    fn render_serial_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let connected = self.is_connected();
+        let selected_port_label = self
+            .serial_ports
+            .iter()
+            .find(|p| p.port_name == self.settings.serial_port)
+            .map(|p| p.display_name.clone())
+            .unwrap_or_else(|| {
+                if self.settings.serial_port.is_empty() {
+                    "No COM port found".into()
+                } else {
+                    self.settings.serial_port.clone()
+                }
+            });
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(section_title("SERIAL PORT", t))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .id("serial-port-dropdown-btn")
+                            .flex_1()
+                            .min_w_0()
+                            .h(px(30.0))
+                            .px(px(8.0))
+                            .rounded(px(6.0))
+                            .bg(if connected { t.card_elevated } else { t.bg })
+                            .border_1()
+                            .border_color(t.border_subtle)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .text_size(px(12.0))
+                            .text_color(if connected {
+                                t.text_muted
+                            } else {
+                                t.text_primary
+                            })
+                            .when(!connected, |el| {
+                                el.cursor_pointer()
+                                    .hover(move |s| s.border_color(t.border_hover))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.active_dropdown = Some(ActiveDropdown::SerialPort);
+                                        cx.notify();
+                                    }))
+                            })
+                            .child(
+                                div()
+                                    .overflow_hidden()
+                                    .child(truncate_chars(&selected_port_label, 24)),
+                            )
+                            .child(div().text_color(t.text_muted).text_size(px(10.0)).child("v")),
+                    )
+                    .child(
+                        small_button("serial-refresh-btn", "Scan", false, !connected, t)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if !this.is_connected() {
+                                    this.refresh_serial_ports(cx);
+                                }
+                            })),
+                    ),
+            )
+            .child(
+                // Baud rate selector
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(field_label("Baud Rate", t))
+                    .child(
+                        div()
+                            .id("serial-baud-dropdown-btn")
+                            .w(px(140.0))
+                            .h(px(28.0))
+                            .px(px(8.0))
+                            .rounded(px(5.0))
+                            .bg(if connected { t.card_elevated } else { t.bg })
+                            .border_1()
+                            .border_color(t.border_subtle)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .font_family("Consolas")
+                            .text_size(px(12.0))
+                            .text_color(if connected {
+                                t.text_muted
+                            } else {
+                                t.text_primary
+                            })
+                            .when(!connected, |el| {
+                                el.cursor_pointer()
+                                    .hover(move |s| s.border_color(t.border_hover))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.active_dropdown = Some(ActiveDropdown::SerialBaud);
+                                        cx.notify();
+                                    }))
+                            })
+                            .child(self.settings.serial_baud_rate.to_string())
+                            .child(div().text_color(t.text_muted).text_size(px(10.0)).child("v")),
+                    ),
+            )
+            .child(
+                // Data bits
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(field_label("Data Bits", t))
+                    .child(div().flex().gap(px(4.0)).children(
+                        DATA_BITS_OPTIONS.into_iter().map(|bits| {
+                            let active = self.settings.serial_data_bits == bits;
+                            small_button(
+                                format!("databits-{bits}"),
+                                bits.to_string(),
+                                active,
+                                !connected,
+                                t,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if !this.is_connected() {
+                                    this.settings.serial_data_bits = bits;
+                                    save_settings(&this.settings);
+                                    cx.notify();
+                                }
+                            }))
+                        }),
+                    )),
+            )
+            .child(
+                // Parity
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(field_label("Parity", t))
+                    .child(div().flex().gap(px(4.0)).children(
+                        SerialParity::ALL.into_iter().map(|p| {
+                            let active = self.settings.serial_parity == p;
+                            small_button(
+                                format!("parity-{}", p.label()),
+                                p.label(),
+                                active,
+                                !connected,
+                                t,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if !this.is_connected() {
+                                    this.settings.serial_parity = p;
+                                    save_settings(&this.settings);
+                                    cx.notify();
+                                }
+                            }))
+                        }),
+                    )),
+            )
+            .child(
+                // Stop bits
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(field_label("Stop Bits", t))
+                    .child(div().flex().gap(px(4.0)).children(
+                        SerialStopBits::ALL.into_iter().map(|sb| {
+                            let active = self.settings.serial_stop_bits == sb;
+                            small_button(
+                                format!("stopbits-{}", sb.label()),
+                                sb.label(),
+                                active,
+                                !connected,
+                                t,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if !this.is_connected() {
+                                    this.settings.serial_stop_bits = sb;
+                                    save_settings(&this.settings);
+                                    cx.notify();
+                                }
+                            }))
+                        }),
+                    )),
+            )
+            .child(
+                // Flow control
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(field_label("Flow Control", t))
+                    .child(div().flex().gap(px(4.0)).children(
+                        SerialFlowControl::ALL.into_iter().map(|fc| {
+                            let active = self.settings.serial_flow_control == fc;
+                            small_button(
+                                format!("flow-{}", fc.label()),
+                                fc.label(),
+                                active,
+                                !connected,
+                                t,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if !this.is_connected() {
+                                    this.settings.serial_flow_control = fc;
+                                    save_settings(&this.settings);
+                                    cx.notify();
+                                }
+                            }))
+                        }),
+                    )),
+            )
+            .child(
+                // DTR / RTS live controls
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(field_label("Control Lines", t))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(6.0))
+                            .child(
+                                small_button(
+                                    "toggle-dtr-btn",
+                                    if self.settings.serial_dtr_enable {
+                                        "DTR: ON"
+                                    } else {
+                                        "DTR: OFF"
+                                    },
+                                    self.settings.serial_dtr_enable,
+                                    true,
+                                    t,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| this.toggle_dtr(cx))),
+                            )
+                            .child(
+                                small_button(
+                                    "toggle-rts-btn",
+                                    if self.settings.serial_rts_enable {
+                                        "RTS: ON"
+                                    } else {
+                                        "RTS: OFF"
+                                    },
+                                    self.settings.serial_rts_enable
+                                        && self.settings.serial_flow_control
+                                            != SerialFlowControl::Hardware,
+                                    self.settings.serial_flow_control != SerialFlowControl::Hardware,
+                                    t,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| this.toggle_rts(cx))),
+                            ),
+                    ),
+            )
+    }
+
+    fn render_tcp_panel(&self, _cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(section_title("TCP CLIENT", t))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(field_label("Host / IP Address", t))
+                    .child(self.tcp_host_input.clone()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(field_label("Port", t))
+                    .child(self.tcp_port_input.clone()),
+            )
+    }
+
+    fn render_visa_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let connected = self.is_connected();
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(section_title("VISA INSTRUMENT", t))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(field_label("Resource String", t))
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(4.0))
+                                    .child(
+                                        small_button(
+                                            "visa-pick-btn",
+                                            format!("List ({})", self.visa_resources.len()),
+                                            false,
+                                            !connected && !self.visa_resources.is_empty(),
+                                            t,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if !this.is_connected()
+                                                && !this.visa_resources.is_empty()
+                                            {
+                                                this.active_dropdown =
+                                                    Some(ActiveDropdown::VisaResource);
+                                                cx.notify();
+                                            }
+                                        })),
+                                    )
+                                    .child(
+                                        small_button(
+                                            "visa-scan-btn",
+                                            if self.visa_busy { "..." } else { "Scan" },
+                                            false,
+                                            !connected && !self.visa_busy,
+                                            t,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if !this.is_connected() {
+                                                this.refresh_visa_resources(cx);
+                                            }
+                                        })),
+                                    ),
+                            ),
+                    )
+                    .child(self.visa_resource_input.clone()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(field_label("Timeout (ms)", t))
+                    .child(div().flex().flex_wrap().gap(px(4.0)).children(
+                        VISA_TIMEOUT_OPTIONS.into_iter().map(|ms| {
+                            let active = self.settings.visa_timeout_ms == ms;
+                            small_button(format!("visa-tmo-{ms}"), ms.to_string(), active, true, t)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.set_visa_timeout(ms, cx);
+                                }))
+                        }),
+                    )),
+            )
+            .child(
+                small_button(
+                    "visa-read-after-btn",
+                    if self.settings.visa_read_after_send {
+                        "[x] Auto-read after ? query"
+                    } else {
+                        "[ ] Auto-read after ? query"
+                    },
+                    self.settings.visa_read_after_send,
+                    true,
+                    t,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.settings.visa_read_after_send = !this.settings.visa_read_after_send;
+                    save_settings(&this.settings);
+                    cx.notify();
+                })),
+            )
+            .when(connected, |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .gap(px(6.0))
+                        .child(
+                            small_button(
+                                "visa-idn-check-btn",
+                                "*IDN? Check",
+                                false,
+                                !self.visa_busy,
+                                t,
+                            )
+                            .flex_1()
+                            .on_click(cx.listener(|this, _, _, cx| this.send_idn_check(cx))),
+                        )
+                        .child(
+                            small_button("visa-manual-read-btn", "Read", false, !self.visa_busy, t)
+                                .flex_1()
+                                .on_click(cx.listener(|this, _, _, cx| this.visa_manual_read(cx))),
+                        ),
+                )
+            })
+            .when_some(self.visa_idn_name.clone(), |el, idn| {
+                el.child(
+                    div()
+                        .p(px(8.0))
+                        .rounded(px(6.0))
+                        .bg(t.success_bg)
+                        .border_1()
+                        .border_color(t.success)
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.success)
+                        .child(format!("IDN: {idn}")),
+                )
+            })
+    }
+
+    fn render_visa_status_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let connected = self.is_connected();
+        let (badge_fg, badge_bg) = match &self.visa_status {
+            VisaDllStatus::Loaded { .. } => (t.success, t.success_bg),
+            VisaDllStatus::Mock => (t.accent, t.accent_soft),
+            VisaDllStatus::NotFound { .. } => (t.warning, t.warning_bg),
+        };
+
+        div()
+            .mt_auto()
+            .p(px(10.0))
+            .rounded(px(7.0))
+            .bg(t.card_bg)
+            .border_1()
+            .border_color(t.border)
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(section_title("VISA RUNTIME", t))
+                    .child(
+                        div()
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .bg(badge_bg)
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(badge_fg)
+                            .child(self.visa_status.short_label()),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(t.text_muted)
+                    .child(self.visa_status.detail_text()),
+            )
+            .child(
+                // Native vs Mock toggle
+                div()
+                    .flex()
+                    .gap(px(4.0))
+                    .child(
+                        small_button(
+                            "visa-backend-native",
+                            "Native DLL",
+                            !self.settings.visa_use_mock,
+                            !connected,
+                            t,
+                        )
+                        .flex_1()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if !this.is_connected() && this.settings.visa_use_mock {
+                                this.settings.visa_use_mock = false;
+                                this.reload_visa_backend(cx);
+                            }
+                        })),
+                    )
+                    .child(
+                        small_button(
+                            "visa-backend-mock",
+                            "Mock Sim",
+                            self.settings.visa_use_mock,
+                            !connected,
+                            t,
+                        )
+                        .flex_1()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if !this.is_connected() && !this.settings.visa_use_mock {
+                                this.settings.visa_use_mock = true;
+                                this.reload_visa_backend(cx);
+                            }
+                        })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(px(4.0))
+                    .child(
+                        small_button(
+                            "visa-browse-dll-btn",
+                            "Select DLL...",
+                            false,
+                            !connected && !self.is_dialog_open,
+                            t,
+                        )
+                        .flex_1()
+                        .on_click(cx.listener(|this, _, _, cx| this.browse_visa_dll(cx))),
+                    )
+                    .child(
+                        small_button("visa-reload-dll-btn", "Reload", false, !connected, t)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if !this.is_connected() {
+                                    this.reload_visa_backend(cx);
+                                }
+                            })),
+                    )
+                    .when(!self.settings.visa_dll_path.is_empty(), |el| {
+                        el.child(
+                            small_button("visa-clear-dll-btn", "Auto", false, !connected, t)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if !this.is_connected() {
+                                        this.settings.visa_dll_path.clear();
+                                        this.reload_visa_backend(cx);
+                                    }
+                                })),
+                        )
+                    }),
+            )
+    }
+
+    fn render_log_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        div()
+            .w_full()
+            .px(px(12.0))
+            .py(px(8.0))
+            .bg(t.panel_bg)
+            .border_b_1()
+            .border_color(t.border)
+            .flex()
+            .flex_col()
+            .gap(px(7.0))
+            .child(
+                // Row 1: Search + Category filters + Auto-scroll + Save + Clear
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(div().w(px(210.0)).child(self.search_input.clone()))
+                    .child(
+                        filter_chip("flt-rx", "RX", self.filter_rx, t.rx_color, t.rx_bg, t)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.filter_rx = !this.filter_rx;
+                                this.rebuild_visible_logs(cx);
+                            })),
+                    )
+                    .child(
+                        filter_chip("flt-tx", "TX", self.filter_tx, t.tx_color, t.tx_bg, t)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.filter_tx = !this.filter_tx;
+                                this.rebuild_visible_logs(cx);
+                            })),
+                    )
+                    .child(
+                        filter_chip("flt-sys", "SYS", self.filter_sys, t.sys_color, t.sys_bg, t)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.filter_sys = !this.filter_sys;
+                                this.rebuild_visible_logs(cx);
+                            })),
+                    )
+                    .child(
+                        filter_chip("flt-err", "ERR", self.filter_err, t.err_color, t.err_bg, t)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.filter_err = !this.filter_err;
+                                this.rebuild_visible_logs(cx);
+                            })),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        small_button(
+                            "autoscroll-btn",
+                            "Auto-scroll",
+                            self.settings.auto_scroll,
+                            true,
+                            t,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.settings.auto_scroll = !this.settings.auto_scroll;
+                            save_settings(&this.settings);
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        small_button("save-log-btn", "Save", false, !self.is_dialog_open, t)
+                            .on_click(cx.listener(|this, _, _, cx| this.save_logs_dialog(cx))),
+                    )
+                    .child(
+                        small_button("clear-log-btn", "Clear", false, true, t).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.all_logs.clear();
+                                this.visible_indices.clear();
+                                this.frame_assembler.clear();
+                                cx.notify();
+                            }),
+                        ),
+                    ),
+            )
+            .child(
+                // Row 2: ViewMode (Text/Hex) + Encoding + RX Delimiter + Show Tags
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(field_label("View:", t))
+                            .children(ViewMode::ALL.into_iter().map(|vm| {
+                                small_button(
+                                    format!("vm-{}", vm.label()),
+                                    vm.label(),
+                                    self.settings.view_mode == vm,
+                                    true,
+                                    t,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.set_view_mode(vm, cx);
+                                }))
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(field_label("Enc:", t))
+                            .children(TextEncoding::ALL.into_iter().map(|enc| {
+                                small_button(
+                                    format!("enc-{}", enc.label()),
+                                    enc.label(),
+                                    self.settings.encoding == enc,
+                                    true,
+                                    t,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.settings.encoding = enc;
+                                    save_settings(&this.settings);
+                                    cx.notify();
+                                }))
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(field_label("RX Delim:", t))
+                            .children(ReceiveDelimiterMode::ALL.into_iter().map(|delim| {
+                                small_button(
+                                    format!("rxdelim-{}", delim.label()),
+                                    delim.label(),
+                                    self.settings.rx_delimiter == delim,
+                                    true,
+                                    t,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.settings.rx_delimiter = delim;
+                                    this.frame_assembler.clear();
+                                    save_settings(&this.settings);
+                                    cx.notify();
+                                }))
+                            })),
+                    )
+                    .child(
+                        small_button(
+                            "show-tags-btn",
+                            "Tags",
+                            self.settings.show_delimiter_tags,
+                            true,
+                            t,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.settings.show_delimiter_tags = !this.settings.show_delimiter_tags;
+                            save_settings(&this.settings);
+                            cx.notify();
+                        })),
+                    ),
+            )
+    }
+
+    fn render_log_viewport(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let count = self.visible_indices.len();
+
+        let body = if count == 0 {
+            div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(12.5))
+                .text_color(t.text_muted)
+                .child("No log entries match the current filter.")
+                .into_any_element()
+        } else {
+            uniform_list(
+                "wirebench-log-list",
+                count,
+                cx.processor(move |this, range: std::ops::Range<usize>, _window, _cx| {
+                    let t = this.theme;
+                    let mut rows = Vec::with_capacity(range.len());
+                    for vis_row in range {
+                        let Some(&log_idx) = this.visible_indices.get(vis_row) else {
+                            continue;
+                        };
+                        let Some(entry) = this.all_logs.get(log_idx) else {
+                            continue;
+                        };
+                        let (badge_fg, badge_bg) = match entry.category {
+                            LogCategory::Receive => (t.rx_color, t.rx_bg),
+                            LogCategory::Transmit => (t.tx_color, t.tx_bg),
+                            LogCategory::System => (t.sys_color, t.sys_bg),
+                            LogCategory::Error => (t.err_color, t.err_bg),
+                        };
+                        let row_bg = if vis_row % 2 == 1 {
+                            t.log_alt_row
+                        } else {
+                            gpui::transparent_black()
+                        };
+                        rows.push(
+                            div()
+                                .w_full()
+                                .h(px(23.0))
+                                .px(px(10.0))
+                                .bg(row_bg)
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .font_family("Consolas")
+                                .text_size(px(12.0))
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .w(px(86.0))
+                                        .text_color(t.text_muted)
+                                        .child(entry.timestamp_text()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .w(px(46.0))
+                                        .h(px(17.0))
+                                        .rounded(px(3.0))
+                                        .bg(badge_bg)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(badge_fg)
+                                        .child(entry.category.label()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .text_color(if entry.category == LogCategory::Error {
+                                            t.err_color
+                                        } else {
+                                            t.text_primary
+                                        })
+                                        .child(entry.message.clone()),
+                                ),
+                        );
+                    }
+                    rows
+                }),
+            )
+            .track_scroll(&self.log_scroll)
+            .flex_1()
+            .w_full()
+            .h_full()
+            .into_any_element()
+        };
+
+        div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .bg(t.log_bg)
+            .flex()
+            .flex_col()
+            .child(body)
+    }
+
+    fn render_composer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let connected = self.is_connected();
+        let is_visa_connected = matches!(self.connection, ActiveConnection::Visa { .. });
+
+        let scpi_presets = ["*IDN?", "*RST", "SYST:ERR?", "*CLS", "MEAS:VOLT:DC?"];
+        let ctrl_tokens = ["[STX]", "[ETX]", "[CR]", "[LF]", "[0xFF]"];
+
+        div()
+            .w_full()
+            .px(px(12.0))
+            .py(px(10.0))
+            .bg(t.panel_bg)
+            .border_t_1()
+            .border_color(t.border)
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                // Quick presets + Control codes + TX delimiter
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap(px(5.0))
+                    .child(field_label("SCPI:", t))
+                    .children(scpi_presets.into_iter().map(|cmd| {
+                        small_button(format!("preset-{cmd}"), cmd, false, true, t).on_click(
+                            cx.listener(move |this, _, _, cx| this.send_preset(cmd, cx)),
+                        )
+                    }))
+                    .child(div().w(px(6.0)))
+                    .child(field_label("Ctrl:", t))
+                    .children(ctrl_tokens.into_iter().map(|tok| {
+                        small_button(format!("ctrl-{tok}"), tok, false, true, t).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.composer_input
+                                    .update(cx, |inp, cx| inp.insert_at_cursor(tok, cx));
+                            }),
+                        )
+                    }))
+                    .child(div().flex_1())
+                    .child(field_label("TX:", t))
+                    .children(TxDelimiter::ALL.into_iter().map(|d| {
+                        small_button(
+                            format!("txdelim-{}", d.label()),
+                            d.label(),
+                            self.settings.tx_delimiter == d,
+                            true,
+                            t,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.settings.tx_delimiter = d;
+                            save_settings(&this.settings);
+                            cx.notify();
+                        }))
+                    })),
+            )
+            .child(
+                // Input row
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(7.0))
+                            .h(px(34.0))
+                            .rounded(px(6.0))
+                            .bg(t.card_bg)
+                            .border_1()
+                            .border_color(t.border)
+                            .flex()
+                            .items_center()
+                            .font_family("Consolas")
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(if self.settings.view_mode == ViewMode::Hex {
+                                t.warning
+                            } else {
+                                t.accent
+                            })
+                            .child(if self.settings.view_mode == ViewMode::Hex {
+                                "HEX"
+                            } else {
+                                "TXT"
+                            }),
+                    )
+                    .child(div().flex_1().min_w_0().child(self.composer_input.clone()))
+                    .child(
+                        div()
+                            .id("composer-send-btn")
+                            .flex_shrink_0()
+                            .h(px(34.0))
+                            .px(px(16.0))
+                            .rounded(px(6.0))
+                            .bg(if connected { t.accent } else { t.card_elevated })
+                            .text_color(if connected { t.accent_text } else { t.text_muted })
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when(connected, |el| {
+                                el.cursor_pointer()
+                                    .hover(move |s| s.bg(t.accent_hover))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.send_composer_command(cx);
+                                    }))
+                            })
+                            .child("Send"),
+                    )
+                    .when(is_visa_connected, |el| {
+                        el.child(
+                            div()
+                                .id("composer-visa-read-btn")
+                                .flex_shrink_0()
+                                .h(px(34.0))
+                                .px(px(12.0))
+                                .rounded(px(6.0))
+                                .bg(t.card_bg)
+                                .border_1()
+                                .border_color(t.border_subtle)
+                                .text_color(t.text_primary)
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(t.card_hover).border_color(t.border_hover))
+                                .on_click(cx.listener(|this, _, _, cx| this.visa_manual_read(cx)))
+                                .child("Read"),
+                        )
+                    }),
+            )
+    }
+
+    fn render_dropdown_overlay(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let active = self.active_dropdown?;
+        let t = self.theme;
+
+        let (title, items): (&str, Vec<(String, String)>) = match active {
+            ActiveDropdown::SerialPort => (
+                "Select Serial Port",
+                self.serial_ports
+                    .iter()
+                    .map(|p| (p.port_name.clone(), p.display_name.clone()))
+                    .collect(),
+            ),
+            ActiveDropdown::SerialBaud => (
+                "Select Baud Rate",
+                BAUD_RATES
+                    .iter()
+                    .map(|b| (b.to_string(), format!("{b} bps")))
+                    .collect(),
+            ),
+            ActiveDropdown::VisaResource => (
+                "Select VISA Resource",
+                self.visa_resources
+                    .iter()
+                    .map(|r| (r.clone(), r.clone()))
+                    .collect(),
+            ),
+        };
+
+        // Per gpui-windows-dev rule #2: full-screen overlay MUST call .occlude()
+        // so hover and mouse events never bleed through to underlying controls.
+        Some(
+            div()
+                .id("dropdown-backdrop")
+                .occlude()
+                .absolute()
+                .inset_0()
+                .bg(t.overlay_bg)
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                    this.active_dropdown = None;
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .w(px(380.0))
+                        .max_h(px(420.0))
+                        .p(px(12.0))
+                        .rounded(px(10.0))
+                        .bg(t.card_bg)
+                        .border_1()
+                        .border_color(t.border_subtle)
+                        .shadow_lg()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .pb(px(4.0))
+                                .border_b_1()
+                                .border_color(t.border)
+                                .child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(t.text_primary)
+                                        .child(title),
+                                )
+                                .child(
+                                    small_button("dropdown-close-btn", "Close", false, true, t)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.active_dropdown = None;
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .child(if items.is_empty() {
+                            div()
+                                .py(px(18.0))
+                                .text_size(px(12.0))
+                                .text_color(t.text_muted)
+                                .child("No items available.")
+                                .into_any_element()
+                        } else {
+                            div()
+                                .id("dropdown-items-scroll")
+                                .flex()
+                                .flex_col()
+                                .gap(px(3.0))
+                                .overflow_y_scroll()
+                                .children(items.into_iter().enumerate().map(|(idx, (val, label))| {
+                                    div()
+                                        .id(SharedString::from(format!("dd-item-{idx}")))
+                                        .px(px(10.0))
+                                        .py(px(7.0))
+                                        .rounded(px(5.0))
+                                        .cursor_pointer()
+                                        .text_size(px(12.0))
+                                        .font_family("Consolas")
+                                        .text_color(t.text_primary)
+                                        .hover(move |s| s.bg(t.card_hover))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            match active {
+                                                ActiveDropdown::SerialPort => {
+                                                    this.settings.serial_port = val.clone();
+                                                }
+                                                ActiveDropdown::SerialBaud => {
+                                                    if let Ok(b) = val.parse::<u32>() {
+                                                        this.settings.serial_baud_rate = b;
+                                                    }
+                                                }
+                                                ActiveDropdown::VisaResource => {
+                                                    this.settings.visa_resource = val.clone();
+                                                    let v = val.clone();
+                                                    this.visa_resource_input
+                                                        .update(cx, |inp, cx| inp.set_text(v, cx));
+                                                }
+                                            }
+                                            save_settings(&this.settings);
+                                            this.active_dropdown = None;
+                                            cx.notify();
+                                        }))
+                                        .child(label)
+                                }))
+                                .into_any_element()
+                        }),
+                ),
+        )
+    }
+}
+
+impl Render for MainView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        div()
+            .relative()
+            .size_full()
+            .bg(t.bg)
+            .text_color(t.text_primary)
+            .font_family("Segoe UI")
+            .flex()
+            .flex_col()
+            .child(self.render_top_bar(cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .child(self.render_sidebar(cx))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .flex()
+                            .flex_col()
+                            .child(self.render_log_toolbar(cx))
+                            .child(self.render_log_viewport(cx))
+                            .child(self.render_composer(cx)),
+                    ),
+            )
+            .children(self.render_dropdown_overlay(cx))
+    }
+}
+
+fn section_title(label: &'static str, t: Theme) -> impl IntoElement {
+    div()
+        .text_size(px(10.5))
+        .font_weight(FontWeight::BOLD)
+        .text_color(t.text_muted)
+        .child(label)
+}
+
+fn field_label(label: &'static str, t: Theme) -> impl IntoElement {
+    div()
+        .text_size(px(11.5))
+        .text_color(t.text_secondary)
+        .child(label)
+}
+
+fn small_button(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    active: bool,
+    enabled: bool,
+    t: Theme,
+) -> gpui::Stateful<gpui::Div> {
+    let mut el = div()
+        .id(id.into())
+        .h(px(26.0))
+        .px(px(8.0))
+        .rounded(px(5.0))
+        .border_1()
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(11.5))
+        .font_weight(if active {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::NORMAL
+        })
+        .bg(if active {
+            t.accent_soft
+        } else {
+            t.card_bg
+        })
+        .border_color(if active { t.accent } else { t.border })
+        .text_color(if !enabled {
+            t.text_muted
+        } else if active {
+            t.accent
+        } else {
+            t.text_secondary
+        });
+    if enabled {
+        el = el
+            .cursor_pointer()
+            .hover(move |s| s.bg(t.card_hover).border_color(t.border_hover));
+    }
+    el.child(label.into())
+}
+
+fn filter_chip(
+    id: &'static str,
+    label: &'static str,
+    active: bool,
+    fg: Hsla,
+    bg: Hsla,
+    t: Theme,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .h(px(26.0))
+        .px(px(8.0))
+        .rounded(px(5.0))
+        .border_1()
+        .bg(if active { bg } else { t.card_bg })
+        .border_color(if active { fg } else { t.border })
+        .text_color(if active { fg } else { t.text_muted })
+        .text_size(px(11.0))
+        .font_weight(FontWeight::BOLD)
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .hover(move |s| s.border_color(t.border_hover))
+        .child(label)
+}
+
+fn format_bytes(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.2} MiB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KiB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}...")
+    } else {
+        prefix
+    }
+}
