@@ -7,6 +7,10 @@ use gpui::{
     Task, UniformListScrollHandle, Window, div, prelude::*, px, uniform_list,
 };
 
+use crate::plot::{
+    CsvLogger, DisplayPaneMode, POLL_INTERVAL_OPTIONS_MS, PlotStore, PollController,
+    PollTickAction, format_axis_value, format_poll_interval, parse_numeric_line,
+};
 use crate::protocol::{
     LogCategory, LogEntry, LogStore, ReceiveDelimiterMode, ReceiveFrameAssembler, TextEncoding,
     TxDelimiter, ViewMode, is_idn_query, parse_hex_bytes, parse_idn_display_name,
@@ -24,6 +28,7 @@ use crate::transport::visa::{
     VISA_TIMEOUT_OPTIONS, VisaBackend, VisaDllStatus, VisaError, VisaSession, create_visa_backend,
 };
 use crate::transport::{CommMode, TransportEvent};
+use crate::ui::plot_view::{PlotCanvasData, render_plot_canvas};
 use crate::ui::text_input::{TextInput, TextInputEvent};
 use crate::ui::theme::Theme;
 use crate::win32::{HwndHandle, extract_hwnd};
@@ -38,6 +43,7 @@ enum ActiveDropdown {
     SerialPort,
     SerialBaud,
     VisaResource,
+    PollInterval,
 }
 
 enum ActiveConnection {
@@ -79,6 +85,13 @@ pub struct MainView {
     // Logs & filtering
     logs: LogStore,
     log_scroll: UniformListScrollHandle,
+
+    // Plotter, CSV logger & auto-query polling (opt-in)
+    pane_mode: DisplayPaneMode,
+    plot_store: PlotStore,
+    csv_logger: Option<CsvLogger>,
+    poll_ctrl: PollController,
+    poll_task: Option<Task<()>>,
 
     // Inputs & history
     tcp_host_input: Entity<TextInput>,
@@ -239,6 +252,11 @@ impl MainView {
             tx_bytes: 0,
             logs: LogStore::default(),
             log_scroll: UniformListScrollHandle::new(),
+            pane_mode: DisplayPaneMode::Log,
+            plot_store: PlotStore::default(),
+            csv_logger: None,
+            poll_ctrl: PollController::default(),
+            poll_task: None,
             tcp_host_input,
             tcp_port_input,
             visa_resource_input,
@@ -301,6 +319,8 @@ impl MainView {
         self.connection_gen = self.connection_gen.wrapping_add(1);
         self.is_connecting = false;
         self.visa_busy = false;
+        self.poll_ctrl.stop();
+        self.poll_task = None;
         // Drop the receiver task BEFORE closing Serial/TCP so any blocked send_blocking
         // in the reader thread unblocks immediately instead of deadlocking join().
         self.pump_task = None;
@@ -319,6 +339,9 @@ impl MainView {
 
     pub fn shutdown_and_save(&mut self, bounds: StoredWindowBounds) {
         self.close_active_connection();
+        if let Some(mut logger) = self.csv_logger.take() {
+            let _ = logger.finish();
+        }
         if bounds.width >= MIN_WINDOW_WIDTH * 0.5 && bounds.height >= MIN_WINDOW_HEIGHT * 0.5 {
             self.settings.window_bounds = Some(bounds);
         }
@@ -356,12 +379,27 @@ impl MainView {
             }
             TransportEvent::Error(msg) => {
                 self.push_log_no_notify(LogCategory::Error, msg);
+                if self.poll_ctrl.on_transport_error() {
+                    self.poll_task = None;
+                    self.push_log_no_notify(
+                        LogCategory::System,
+                        "Auto-Query polling stopped due to transport error.",
+                    );
+                }
             }
             TransportEvent::Disconnected(msg) => {
                 self.flush_pending_frame(cx);
+                let was_polling = self.poll_ctrl.is_active();
+                self.stop_csv_recording_no_notify();
                 self.close_active_connection();
                 self.visa_idn_name = None;
                 self.sync_input_disabled_states(cx);
+                if was_polling {
+                    self.push_log_no_notify(
+                        LogCategory::System,
+                        "Auto-Query polling stopped (disconnected).",
+                    );
+                }
                 self.push_log_no_notify(LogCategory::System, msg);
             }
         }
@@ -415,8 +453,43 @@ impl MainView {
         }
     }
 
+    fn is_plot_or_csv_active(&self) -> bool {
+        self.pane_mode != DisplayPaneMode::Log || self.csv_logger.is_some()
+    }
+
+    fn ingest_numeric_text(&mut self, decoded: &str) {
+        for raw_line in decoded.split(['\r', '\n']) {
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let pairs = parse_numeric_line(trimmed);
+            if pairs.is_empty() {
+                continue;
+            }
+            if self.pane_mode != DisplayPaneMode::Log {
+                self.plot_store.push_pairs(&pairs);
+            }
+            if let Some(logger) = self.csv_logger.as_mut()
+                && let Err(err) = logger.write_sample(&pairs)
+            {
+                let mut failed = self.csv_logger.take();
+                if let Some(l) = failed.as_mut() {
+                    let _ = l.finish();
+                }
+                self.push_log_no_notify(
+                    LogCategory::Error,
+                    format!("CSV recording stopped: {err}"),
+                );
+            }
+        }
+    }
+
     fn emit_received_frame(&mut self, payload: &[u8], tag: &str) {
         let decoded = self.settings.encoding.decode(payload);
+        if self.is_plot_or_csv_active() {
+            self.ingest_numeric_text(&decoded);
+        }
         let mut text = sanitize_single_line_log(&decoded, self.settings.show_delimiter_tags);
         if self.settings.show_delimiter_tags && !tag.is_empty() {
             text.push_str(tag);
@@ -700,6 +773,200 @@ impl MainView {
         .detach();
     }
 
+    fn set_pane_mode(&mut self, mode: DisplayPaneMode, cx: &mut Context<Self>) {
+        if self.pane_mode == mode {
+            return;
+        }
+        self.pane_mode = mode;
+        if mode != DisplayPaneMode::Plot {
+            self.scroll_log_to_bottom_if_auto();
+        }
+        cx.notify();
+    }
+
+    fn stop_csv_recording_no_notify(&mut self) {
+        if let Some(mut logger) = self.csv_logger.take() {
+            let path_disp = logger.path().display().to_string();
+            match logger.finish() {
+                Ok(rows) => self.push_log_no_notify(
+                    LogCategory::System,
+                    format!("CSV recording saved ({rows} rows) to {path_disp}"),
+                ),
+                Err(err) => self.push_log_no_notify(LogCategory::Error, err),
+            };
+        }
+    }
+
+    fn stop_csv_recording(&mut self, cx: &mut Context<Self>) {
+        if self.csv_logger.is_some() {
+            self.stop_csv_recording_no_notify();
+            self.scroll_log_to_bottom_if_auto();
+            cx.notify();
+        }
+    }
+
+    fn toggle_csv_recording(&mut self, cx: &mut Context<Self>) {
+        if self.csv_logger.is_some() {
+            self.stop_csv_recording(cx);
+            return;
+        }
+        if self.is_dialog_open {
+            return;
+        }
+        self.active_dropdown = None;
+        self.is_dialog_open = true;
+        cx.notify();
+
+        let default_name = format!(
+            "wirebench_plot_{}.csv",
+            chrono::Local::now().format("%Y%m%d_%H%M%S")
+        );
+        let mut dialog = rfd::AsyncFileDialog::new()
+            .set_title("Record Waveform CSV")
+            .set_file_name(default_name)
+            .add_filter("CSV File", &["csv"]);
+        if let Some(hwnd) = self.main_hwnd.as_ref() {
+            dialog = dialog.set_parent(hwnd);
+        }
+
+        cx.spawn(async move |this, cx| {
+            let picked = dialog.save_file().await.map(|h| h.path().to_path_buf());
+            let _ = this.update(cx, |view, cx| {
+                view.is_dialog_open = false;
+                if let Some(path) = picked {
+                    let initial_cols = view.plot_store.channel_names();
+                    match CsvLogger::start(path.clone(), initial_cols) {
+                        Ok(logger) => {
+                            view.csv_logger = Some(logger);
+                            view.append_log(
+                                LogCategory::System,
+                                format!("CSV recording started: {}", path.display()),
+                                cx,
+                            );
+                        }
+                        Err(err) => {
+                            view.append_log(LogCategory::Error, err, cx);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn toggle_polling(&mut self, cx: &mut Context<Self>) {
+        if self.poll_ctrl.is_active() {
+            self.stop_polling(Some("Auto-Query polling stopped."), cx);
+        } else {
+            self.start_polling(cx);
+        }
+    }
+
+    fn start_polling(&mut self, cx: &mut Context<Self>) {
+        if !self.is_connected() {
+            self.append_log(
+                LogCategory::Error,
+                "Connect first before starting Auto-Query polling.",
+                cx,
+            );
+            return;
+        }
+        let cmd = self.composer_input.read(cx).text().trim().to_string();
+        if cmd.is_empty() {
+            self.append_log(
+                LogCategory::Error,
+                "Enter a command in the composer (e.g. MEAS:VOLT:DC?) before starting Poll.",
+                cx,
+            );
+            return;
+        }
+        let Some(tick_gen) = self.poll_ctrl.start(true) else {
+            return;
+        };
+        let interval_ms = self.settings.poll_interval_ms;
+        self.append_log(
+            LogCategory::System,
+            format!(
+                "Auto-Query polling started: '{cmd}' every {}.",
+                format_poll_interval(interval_ms)
+            ),
+            cx,
+        );
+
+        self.poll_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let next_delay = this.update(cx, |view, cx| -> Option<u64> {
+                    let in_flight = matches!(view.connection, ActiveConnection::Visa { .. })
+                        && view.visa_busy;
+                    match view
+                        .poll_ctrl
+                        .evaluate_tick(tick_gen, view.is_connected(), in_flight)
+                    {
+                        PollTickAction::Stop => {
+                            view.poll_task = None;
+                            cx.notify();
+                            None
+                        }
+                        PollTickAction::SkipInFlight => Some(view.settings.poll_interval_ms),
+                        PollTickAction::Send => {
+                            let cur_cmd = view.composer_input.read(cx).text().trim().to_string();
+                            if cur_cmd.is_empty() {
+                                view.stop_polling(
+                                    Some("Auto-Query polling stopped (composer cleared)."),
+                                    cx,
+                                );
+                                return None;
+                            }
+                            if !view.send_payload_string(&cur_cmd, false, false, cx) {
+                                view.stop_polling(
+                                    Some("Auto-Query polling stopped due to send error."),
+                                    cx,
+                                );
+                                return None;
+                            }
+                            Some(view.settings.poll_interval_ms)
+                        }
+                    }
+                });
+
+                match next_delay {
+                    Ok(Some(ms)) => {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(ms))
+                            .await;
+                    }
+                    _ => break,
+                }
+            }
+        }));
+        cx.notify();
+    }
+
+    fn stop_polling(&mut self, reason: Option<&str>, cx: &mut Context<Self>) {
+        let was_active = self.poll_ctrl.stop();
+        self.poll_task = None;
+        if was_active {
+            if let Some(msg) = reason {
+                self.push_log_no_notify(LogCategory::System, msg);
+                self.scroll_log_to_bottom_if_auto();
+            }
+            cx.notify();
+        }
+    }
+
+    fn stop_polling_on_error(&mut self, cx: &mut Context<Self>) {
+        if self.poll_ctrl.on_transport_error() {
+            self.poll_task = None;
+            self.push_log_no_notify(
+                LogCategory::System,
+                "Auto-Query polling stopped due to query error.",
+            );
+            self.scroll_log_to_bottom_if_auto();
+            cx.notify();
+        }
+    }
+
     fn toggle_connect(&mut self, cx: &mut Context<Self>) {
         if self.is_connected() || self.is_connecting {
             self.disconnect(cx);
@@ -909,11 +1176,19 @@ impl MainView {
 
     fn disconnect(&mut self, cx: &mut Context<Self>) {
         let was_connecting = self.is_connecting && !self.is_connected();
+        let was_polling = self.poll_ctrl.is_active();
         self.flush_pending_frame(cx);
+        self.stop_csv_recording_no_notify();
         let label = self.connection_label();
         self.close_active_connection();
         self.visa_idn_name = None;
         self.sync_input_disabled_states(cx);
+        if was_polling {
+            self.push_log_no_notify(
+                LogCategory::System,
+                "Auto-Query polling stopped (disconnected).",
+            );
+        }
         let msg = if was_connecting {
             "Connection attempt cancelled.".to_string()
         } else {
@@ -1120,6 +1395,7 @@ impl MainView {
                             }
                             Ok(Err(err)) => {
                                 view.append_log(LogCategory::Error, err.to_string(), cx);
+                                view.stop_polling_on_error(cx);
                             }
                             Err(_) => {
                                 view.append_log(
@@ -1127,6 +1403,7 @@ impl MainView {
                                     "VISA I/O worker terminated unexpectedly.",
                                     cx,
                                 );
+                                view.stop_polling_on_error(cx);
                             }
                         }
                         cx.notify();
@@ -1217,9 +1494,11 @@ impl MainView {
                     "VISA read timed out (no response; session remains open).",
                     cx,
                 );
+                self.stop_polling_on_error(cx);
             }
             Err(err) => {
                 self.append_log(LogCategory::Error, err.to_string(), cx);
+                self.stop_polling_on_error(cx);
             }
         }
     }
@@ -2064,12 +2343,12 @@ impl MainView {
             .flex_col()
             .gap(px(7.0))
             .child(
-                // Row 1: Search + Category filters + Auto-scroll + Save + Clear
+                // Row 1: Search + Category filters + Pane switch (Log|Plot|Split) + Auto-scroll + Save + Clear
                 div()
                     .flex()
                     .items_center()
                     .gap(px(6.0))
-                    .child(div().w(px(210.0)).child(self.search_input.clone()))
+                    .child(div().w(px(164.0)).child(self.search_input.clone()))
                     .child(
                         filter_chip("flt-rx", "RX", self.logs.filter_rx, t.rx_color, t.rx_bg, t)
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -2112,6 +2391,81 @@ impl MainView {
                             this.rebuild_visible_logs(cx);
                         })),
                     )
+                    .child(
+                        // Opt-in Log | Plot | Split segmented switch
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .p(px(2.0))
+                            .rounded(px(6.0))
+                            .bg(t.bg)
+                            .border_1()
+                            .border_color(t.border)
+                            .gap(px(2.0))
+                            .children(DisplayPaneMode::ALL.into_iter().map(|pm| {
+                                let active = self.pane_mode == pm;
+                                div()
+                                    .id(SharedString::from(format!("pane-mode-{}", pm.label())))
+                                    .h(px(22.0))
+                                    .px(px(8.0))
+                                    .rounded(px(4.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(11.0))
+                                    .font_weight(if active {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .bg(if active {
+                                        t.accent
+                                    } else {
+                                        gpui::transparent_black()
+                                    })
+                                    .text_color(if active {
+                                        t.accent_text
+                                    } else {
+                                        t.text_secondary
+                                    })
+                                    .cursor_pointer()
+                                    .when(!active, |el| el.hover(move |s| s.bg(t.card_hover)))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.set_pane_mode(pm, cx);
+                                    }))
+                                    .child(pm.label())
+                            })),
+                    )
+                    .when(self.pane_mode == DisplayPaneMode::Log && self.csv_logger.is_some(), |el| {
+                        let rows = self
+                            .csv_logger
+                            .as_ref()
+                            .map(|l| l.rows_written())
+                            .unwrap_or(0);
+                        el.child(
+                            div()
+                                .id("toolbar-stop-csv-btn")
+                                .flex_shrink_0()
+                                .h(px(26.0))
+                                .px(px(8.0))
+                                .rounded(px(5.0))
+                                .bg(t.danger_bg)
+                                .border_1()
+                                .border_color(t.danger)
+                                .text_color(t.danger)
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::BOLD)
+                                .flex()
+                                .items_center()
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(t.danger).text_color(t.accent_text))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.stop_csv_recording(cx);
+                                }))
+                                .child(format!("REC {rows}")),
+                        )
+                    })
                     .child(div().flex_1())
                     .child(
                         small_button(
@@ -2330,6 +2684,267 @@ impl MainView {
             .child(body)
     }
 
+    fn render_plot_panel(&self, split: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let paused = self.plot_store.is_paused();
+        let is_recording = self.csv_logger.is_some();
+        let csv_rows = self
+            .csv_logger
+            .as_ref()
+            .map(|l| l.rows_written())
+            .unwrap_or(0);
+        let channels = self.plot_store.channels();
+        let has_data = self.plot_store.visible_bounds().is_some();
+        let canvas_data = PlotCanvasData::from_store(&self.plot_store, t);
+
+        let status_summary = if channels.is_empty() {
+            "Waiting for numeric RX (+3.30E+00, key:val, JSON, CSV)".to_string()
+        } else {
+            format!(
+                "{} ch · {} pts{}",
+                channels.len(),
+                self.plot_store.total_samples(),
+                if paused { " · PAUSED" } else { "" }
+            )
+        };
+
+        let csv_btn = div()
+            .id("plot-csv-toggle-btn")
+            .flex_shrink_0()
+            .h(px(24.0))
+            .px(px(8.0))
+            .rounded(px(5.0))
+            .border_1()
+            .flex()
+            .items_center()
+            .gap(px(5.0))
+            .text_size(px(11.0))
+            .font_weight(if is_recording {
+                FontWeight::BOLD
+            } else {
+                FontWeight::MEDIUM
+            })
+            .bg(if is_recording {
+                t.danger_bg
+            } else {
+                t.card_bg
+            })
+            .border_color(if is_recording { t.danger } else { t.border })
+            .text_color(if is_recording {
+                t.danger
+            } else if self.is_dialog_open {
+                t.text_muted
+            } else {
+                t.text_secondary
+            })
+            .when(is_recording || !self.is_dialog_open, |el| {
+                el.cursor_pointer()
+                    .hover(move |s| {
+                        if is_recording {
+                            s.bg(t.danger).text_color(t.accent_text)
+                        } else {
+                            s.bg(t.card_hover).border_color(t.border_hover)
+                        }
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle_csv_recording(cx);
+                    }))
+            })
+            .child(
+                div()
+                    .w(px(6.0))
+                    .h(px(6.0))
+                    .rounded(px(99.0))
+                    .bg(if is_recording {
+                        t.danger
+                    } else {
+                        t.text_muted
+                    }),
+            )
+            .child(if is_recording {
+                format!("Stop CSV ({csv_rows})")
+            } else {
+                "REC CSV".into()
+            });
+
+        let mut panel = div()
+            .flex_1()
+            .min_h(px(if split { 180.0 } else { 220.0 }))
+            .w_full()
+            .bg(t.panel_bg)
+            .flex()
+            .flex_col();
+
+        if split {
+            panel = panel.border_b_1().border_color(t.border);
+        }
+
+        panel
+            .child(
+                // Compact Plot header bar
+                div()
+                    .w_full()
+                    .h(px(32.0))
+                    .px(px(12.0))
+                    .bg(t.bar_bg)
+                    .border_b_1()
+                    .border_color(t.border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.0))
+                            .min_w_0()
+                            .child(section_title("WAVEFORM PLOT", t))
+                            .child(
+                                div()
+                                    .font_family("Consolas")
+                                    .text_size(px(11.0))
+                                    .text_color(if paused { t.warning } else { t.text_muted })
+                                    .child(status_summary),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(
+                                small_button(
+                                    "plot-pause-btn",
+                                    if paused { "Resume" } else { "Pause" },
+                                    paused,
+                                    true,
+                                    t,
+                                )
+                                .h(px(24.0))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.plot_store.toggle_paused();
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                small_button("plot-clear-btn", "Clear", false, true, t)
+                                    .h(px(24.0))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.plot_store.clear();
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(csv_btn),
+                    ),
+            )
+            .child(
+                // Plot canvas container
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h(px(100.0))
+                    .w_full()
+                    .px(px(4.0))
+                    .py(px(2.0))
+                    .child(render_plot_canvas(canvas_data))
+                    .when(!has_data, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(12.0))
+                                .text_color(t.text_muted)
+                                .child(if channels.is_empty() {
+                                    "Send or poll numeric data (e.g. MEAS:VOLT:DC?, key:value, JSON, CSV) to plot waveforms."
+                                } else {
+                                    "All channels hidden — click a channel in the legend below to show it."
+                                }),
+                        )
+                    }),
+            )
+            .when(!channels.is_empty(), |el| {
+                el.child(
+                    // Interactive channel legend strip (bounded height for many channels)
+                    div()
+                        .id("plot-legend-scroll")
+                        .w_full()
+                        .max_h(px(64.0))
+                        .overflow_y_scroll()
+                        .px(px(12.0))
+                        .py(px(5.0))
+                        .bg(t.bar_bg)
+                        .border_t_1()
+                        .border_color(t.border)
+                        .flex()
+                        .items_center()
+                        .flex_wrap()
+                        .gap(px(6.0))
+                        .children(channels.iter().enumerate().map(|(idx, ch)| {
+                            let color = t.plot_palette[ch.color_idx % t.plot_palette.len()];
+                            let visible = ch.visible;
+                            let stats = format!(
+                                "{}  [{} .. {}]",
+                                format_axis_value(ch.latest),
+                                format_axis_value(ch.min),
+                                format_axis_value(ch.max)
+                            );
+                            div()
+                                .id(SharedString::from(format!("plot-legend-{idx}")))
+                                .px(px(7.0))
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .bg(if visible { t.card_bg } else { t.bg })
+                                .border_1()
+                                .border_color(if visible { t.border_subtle } else { t.border })
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .cursor_pointer()
+                                .hover(move |s| s.border_color(t.border_hover))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.plot_store.toggle_channel(idx);
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .w(px(8.0))
+                                        .h(px(8.0))
+                                        .rounded(px(99.0))
+                                        .bg(if visible { color } else { t.border_subtle }),
+                                )
+                                .child(
+                                    div()
+                                        .font_family("Consolas")
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if visible {
+                                            t.text_primary
+                                        } else {
+                                            t.text_muted
+                                        })
+                                        .child(ch.name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .font_family("Consolas")
+                                        .text_size(px(10.5))
+                                        .text_color(if visible {
+                                            t.text_secondary
+                                        } else {
+                                            t.text_muted
+                                        })
+                                        .child(stats),
+                                )
+                        })),
+                )
+            })
+    }
+
     fn render_composer(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let connected = self.is_connected();
@@ -2385,6 +3000,105 @@ impl MainView {
                             .child(if is_hex { "HEX" } else { "TXT" }),
                     )
                     .child(div().flex_1().min_w_0().child(self.composer_input.clone()))
+                    .child(
+                        // Compact Auto-Query Poll interval selector + Start/Stop toggle
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .id("poll-interval-btn")
+                                    .h(px(34.0))
+                                    .px(px(8.0))
+                                    .rounded(px(6.0))
+                                    .bg(t.card_bg)
+                                    .border_1()
+                                    .border_color(t.border_subtle)
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .font_family("Consolas")
+                                    .text_size(px(11.5))
+                                    .text_color(t.text_secondary)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(t.card_hover).border_color(t.border_hover))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.active_dropdown = Some(ActiveDropdown::PollInterval);
+                                        cx.notify();
+                                    }))
+                                    .child(format_poll_interval(self.settings.poll_interval_ms))
+                                    .child(
+                                        div()
+                                            .text_size(px(9.5))
+                                            .text_color(t.text_muted)
+                                            .child("v"),
+                                    ),
+                            )
+                            .child({
+                                let polling = self.poll_ctrl.is_active();
+                                div()
+                                    .id("poll-toggle-btn")
+                                    .h(px(34.0))
+                                    .px(px(10.0))
+                                    .rounded(px(6.0))
+                                    .border_1()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap(px(5.0))
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .bg(if polling {
+                                        t.success_bg
+                                    } else if connected {
+                                        t.card_bg
+                                    } else {
+                                        t.card_elevated
+                                    })
+                                    .border_color(if polling {
+                                        t.success
+                                    } else if connected {
+                                        t.border_subtle
+                                    } else {
+                                        t.border
+                                    })
+                                    .text_color(if polling {
+                                        t.success
+                                    } else if connected {
+                                        t.text_primary
+                                    } else {
+                                        t.text_muted
+                                    })
+                                    .when(connected || polling, |el| {
+                                        el.cursor_pointer()
+                                            .hover(move |s| {
+                                                if polling {
+                                                    s.bg(t.danger_bg)
+                                                        .border_color(t.danger)
+                                                        .text_color(t.danger)
+                                                } else {
+                                                    s.bg(t.card_hover)
+                                                        .border_color(t.border_hover)
+                                                }
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.toggle_polling(cx);
+                                            }))
+                                    })
+                                    .when(polling, |el| {
+                                        el.child(
+                                            div()
+                                                .w(px(6.0))
+                                                .h(px(6.0))
+                                                .rounded(px(99.0))
+                                                .bg(t.success),
+                                        )
+                                    })
+                                    .child(if polling { "Stop" } else { "Poll" })
+                            }),
+                    )
                     .child(
                         div()
                             .id("composer-send-btn")
@@ -2527,6 +3241,13 @@ impl MainView {
                     .map(|r| (r.clone(), r.clone()))
                     .collect(),
             ),
+            ActiveDropdown::PollInterval => (
+                "Select Auto-Query Poll Interval",
+                POLL_INTERVAL_OPTIONS_MS
+                    .iter()
+                    .map(|ms| (ms.to_string(), format!("{} ({ms} ms)", format_poll_interval(*ms))))
+                    .collect(),
+            ),
         };
 
         // Per gpui-windows-dev rule #2: full-screen overlay MUST call .occlude()
@@ -2623,6 +3344,11 @@ impl MainView {
                                                     this.visa_resource_input
                                                         .update(cx, |inp, cx| inp.set_text(v, cx));
                                                 }
+                                                ActiveDropdown::PollInterval => {
+                                                    if let Ok(ms) = val.parse::<u64>() {
+                                                        this.settings.poll_interval_ms = ms;
+                                                    }
+                                                }
                                             }
                                             save_settings(&this.settings);
                                             this.active_dropdown = None;
@@ -2665,7 +3391,21 @@ impl Render for MainView {
                             .flex_col()
                             .child(self.render_composer(cx))
                             .child(self.render_log_toolbar(cx))
-                            .child(self.render_log_viewport(cx)),
+                            .child(match self.pane_mode {
+                                DisplayPaneMode::Log => self.render_log_viewport(cx).into_any_element(),
+                                DisplayPaneMode::Plot => {
+                                    self.render_plot_panel(false, cx).into_any_element()
+                                }
+                                DisplayPaneMode::Split => div()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .w_full()
+                                    .flex()
+                                    .flex_col()
+                                    .child(self.render_plot_panel(true, cx))
+                                    .child(self.render_log_viewport(cx))
+                                    .into_any_element(),
+                            }),
                     ),
             )
             .children(self.render_dropdown_overlay(cx))

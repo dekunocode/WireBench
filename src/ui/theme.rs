@@ -69,6 +69,8 @@ pub struct Theme {
     pub err_bg: Hsla,
     pub selection_bg: Hsla,
     pub overlay_bg: Hsla,
+    pub plot_grid: Hsla,
+    pub plot_palette: [Hsla; 8],
 }
 
 impl Theme {
@@ -108,6 +110,17 @@ impl Theme {
             err_bg: rgba(0xf8717124).into(),
             selection_bg: rgba(0x38bdf848).into(),
             overlay_bg: rgba(0x00000055).into(),
+            plot_grid: rgba(0x94a3b826).into(),
+            plot_palette: [
+                rgb(0x38bdf8).into(), // sky/cyan
+                rgb(0x34d399).into(), // emerald
+                rgb(0xfbbf24).into(), // amber
+                rgb(0xf87171).into(), // coral/rose
+                rgb(0xc084fc).into(), // violet
+                rgb(0xfb923c).into(), // orange
+                rgb(0xa3e635).into(), // lime
+                rgb(0xf472b6).into(), // pink
+            ],
         }
     }
 
@@ -147,6 +160,17 @@ impl Theme {
             err_bg: rgba(0xb91c1c18).into(),
             selection_bg: rgba(0x0284c736).into(),
             overlay_bg: rgba(0x0f172a40).into(),
+            plot_grid: rgba(0x64748b2b).into(),
+            plot_palette: [
+                rgb(0x0284c7).into(), // sky-600
+                rgb(0x059669).into(), // emerald-600
+                rgb(0xd97706).into(), // amber-600
+                rgb(0xdc2626).into(), // red-600
+                rgb(0x7c3aed).into(), // violet-600
+                rgb(0xea580c).into(), // orange-600
+                rgb(0x65a30d).into(), // lime-600
+                rgb(0xdb2777).into(), // pink-600
+            ],
         }
     }
 }

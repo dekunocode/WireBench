@@ -49,6 +49,14 @@
 - **高速日志查看器**：虚拟滚动（`uniform_list`）+ O(1) 环形缓冲区（上限 2,000 行 / 16 MiB）、`RX` / `TX` / `SYS` / `ERR` 过滤、增量搜索、自动滚动、异步保存文件（`Save`）以及收发字节计数器（点击重置）。
 - **主题与配置持久化**：一键切换 Dark / Light 主题；连接设置及窗口位置/大小自动保存至 `%APPDATA%\WireBench\settings.json`。
 
+### 5. 实时波形绘图仪、流式 CSV 记录与 Auto-Query 自动轮询（v0.2.0）
+- **按需启用波形绘图仪（`Log` | `Plot` | `Split`）**：在日志工具栏一键切换视图（默认 `Log` 模式且未开启 CSV 时零解析/零渲染开销）。支持最多 16 通道 × 2,000 点 O(1) 环形缓冲区、自动 Y 轴缩放与网格刻度、可点击切换显示/隐藏的通道图例（显示最新值 / 最小值 / 最大值）以及 `Pause` / `Clear`。
+- **多格式数值解析器**：自动识别 Arduino Plotter 格式（`temp:25.4, v:3.31` / `key=value`）、扁平 JSON 行（`{"temp": 25.4, "v": 3.31}`）、纯数值 CSV 以及 VISA 科学计数法（`+3.3012E+00` → `CH1` 等），安全忽略非数值文本、`NaN` 和 `Inf`。
+- **流式 CSV 记录器（`REC CSV`）**：通过 `BufWriter` 流式写入 ISO-8601 时间戳、经过秒数及动态通道列，在停止、断开连接或关闭应用时确保安全刷新并关闭文件。
+- **Auto-Query 自动轮询**：连接状态下按所选间隔（`200ms` / `500ms` / `1s` / `2s`）周期性发送当前输入区命令（如 `MEAS:VOLT:DC?`），避免与进行中的 VISA 查询重叠，并在断开或出错时自动停止。
+
+![WireBench 实时波形绘图仪](docs/images/wirebench-plot-dark.png)
+
 ---
 
 ## 运行环境
@@ -92,9 +100,10 @@ cargo build --release
     ├── main.rs           # 应用启动、窗口恢复、退出时保存
     ├── settings.rs       # JSON 配置读写与多显示器边界校验
     ├── win32.rs          # Win32 HWND 提取（原生对话框父窗口联动）
+    ├── plot/             # 数值解析器、O(1) 环形缓冲区、流式 CSV 记录器与轮询控制
     ├── protocol/         # 分隔符重组、控制码/Hex 解析器、SCPI 判定、日志存储
     ├── transport/        # Serial / TCP / VISA（动态 DLL 加载器与 Mock 后端）
-    └── ui/               # GPUI 主界面、自定义 TextInput、Dark/Light 主题
+    └── ui/               # GPUI 主界面、波形绘图仪、自定义 TextInput、Dark/Light 主题
 ```
 
 ---

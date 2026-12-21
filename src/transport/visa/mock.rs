@@ -96,13 +96,19 @@ impl VisaSession for MockVisaSession {
             self.last_error = "+0,\"No error\"".into();
             self.queue.push_back(resp.into_bytes());
         } else if upper.starts_with("MEAS:VOLT") {
-            self.meas_counter += 1;
-            let val = 3.3000 + (self.meas_counter % 5) as f64 * 0.0012;
+            self.meas_counter = self.meas_counter.wrapping_add(1);
+            let t = self.meas_counter as f64 * 0.28;
+            let wave = 0.045 * t.sin() + 0.012 * (t * 2.3).cos();
+            let noise = deterministic_noise(self.meas_counter) * 0.003;
+            let val = 3.3000 + wave + noise;
             self.queue
                 .push_back(format!("+{val:.6}E+00\n").into_bytes());
         } else if upper.starts_with("MEAS:CURR") {
-            self.meas_counter += 1;
-            let val = 0.1250 + (self.meas_counter % 4) as f64 * 0.0005;
+            self.meas_counter = self.meas_counter.wrapping_add(1);
+            let t = self.meas_counter as f64 * 0.28;
+            let wave = 0.015 * (t * 0.8 + 0.7).sin() + 0.004 * (t * 1.9).cos();
+            let noise = deterministic_noise(self.meas_counter.wrapping_add(37)) * 0.0012;
+            let val = 0.1250 + wave + noise;
             self.queue
                 .push_back(format!("+{val:.6}E+00\n").into_bytes());
         } else if upper.contains('?') {
@@ -124,6 +130,12 @@ impl VisaSession for MockVisaSession {
         }
         self.queue.pop_front().ok_or(VisaError::Timeout)
     }
+}
+
+fn deterministic_noise(step: u32) -> f64 {
+    let mixed = step.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+    let byte = ((mixed >> 16) & 0xFF) as f64;
+    (byte / 255.0) - 0.5
 }
 
 #[cfg(test)]
@@ -172,5 +184,35 @@ mod tests {
         let mut err = backend.open(MOCK_ERROR_RESOURCE, 500).unwrap();
         assert!(matches!(err.write(b"*IDN?\n"), Err(VisaError::Io(_))));
         assert!(matches!(err.read(), Err(VisaError::Io(_))));
+    }
+
+    #[test]
+    fn mock_visa_meas_queries_produce_varying_waveforms() {
+        let backend = MockVisaBackend::new();
+        let mut session = backend.open(MOCK_DMM_RESOURCE, 1000).unwrap();
+
+        let mut volts = Vec::new();
+        for _ in 0..12 {
+            session.write(b"MEAS:VOLT:DC?\n").unwrap();
+            let raw = String::from_utf8(session.read().unwrap()).unwrap();
+            let val: f64 = raw.trim().parse().unwrap();
+            assert!(val.is_finite() && (3.20..=3.40).contains(&val));
+            volts.push(val);
+        }
+        let v_min = volts.iter().copied().fold(f64::INFINITY, f64::min);
+        let v_max = volts.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        assert!(v_max - v_min > 0.02, "expected realistic voltage variation");
+
+        let mut currs = Vec::new();
+        for _ in 0..12 {
+            session.write(b"MEAS:CURR:DC?\n").unwrap();
+            let raw = String::from_utf8(session.read().unwrap()).unwrap();
+            let val: f64 = raw.trim().parse().unwrap();
+            assert!(val.is_finite() && (0.09..=0.16).contains(&val));
+            currs.push(val);
+        }
+        let c_min = currs.iter().copied().fold(f64::INFINITY, f64::min);
+        let c_max = currs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        assert!(c_max - c_min > 0.005, "expected realistic current variation");
     }
 }

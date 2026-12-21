@@ -1,5 +1,6 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
+mod plot;
 mod protocol;
 mod settings;
 mod transport;
@@ -12,7 +13,8 @@ use gpui::{
 use gpui_platform::application;
 
 use crate::settings::{
-    MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, StoredWindowBounds, load_settings, resolve_window_bounds,
+    DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH,
+    StoredWindowBounds, load_settings, resolve_window_bounds,
 };
 use crate::ui::main_view::MainView;
 use crate::ui::text_input;
@@ -65,7 +67,7 @@ fn main() {
             } else {
                 WindowBounds::Windowed(Bounds::centered(
                     None,
-                    size(px(1240.0), px(760.0)),
+                    size(px(DEFAULT_WINDOW_WIDTH), px(DEFAULT_WINDOW_HEIGHT)),
                     cx,
                 ))
             };

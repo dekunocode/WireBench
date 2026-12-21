@@ -49,6 +49,14 @@ Manage serial devices (COM ports), TCP sockets, and SCPI / VISA instruments (suc
 - **High-speed Log Viewer**: Virtual scrolling (`uniform_list`) + O(1) ring buffer (up to 2,000 lines / 16 MiB cap), `RX` / `TX` / `SYS` / `ERR` filters, incremental search, auto-scroll, asynchronous file save (`Save`), and TX/RX byte counters (click to reset).
 - **Themes & Persistent Settings**: One-click Dark / Light theme toggle. Connection settings and window position/size are automatically saved to `%APPDATA%\WireBench\settings.json`.
 
+### 5. Real-Time Waveform Plotter, Streaming CSV Logger & Auto-Query Polling (v0.2.0)
+- **Opt-in Waveform Plotter (`Log` | `Plot` | `Split`)**: Switch views from the log toolbar to plot incoming numeric data in real time (zero parsing/rendering overhead when in default `Log` mode with CSV recording off). Features an O(1) ring buffer (up to 16 channels × 2,000 points), auto Y-axis scaling with clean grid ticks, interactive channel legend (`latest / min / max`, click to toggle visibility), and `Pause` / `Clear`.
+- **Multi-Format Numeric Parser**: Automatically parses Arduino plotter format (`temp:25.4, v:3.31` / `key=value`), flat JSON lines (`{"temp": 25.4, "v": 3.31}`), plain numeric CSV, and VISA scientific notation (`+3.3012E+00` -> `CH1`, `CH2`, ...), safely ignoring non-numeric lines, `NaN`, and `Inf`.
+- **Streaming CSV Logger (`REC CSV`)**: Writes ISO-8601 timestamps, elapsed seconds, and ordered/dynamic channel columns via `BufWriter`, with guaranteed flush and clean close on Stop, Disconnect, or app exit.
+- **Auto-Query Polling**: Periodically sends the current composer command (e.g. `MEAS:VOLT:DC?`) at `200ms` / `500ms` / `1s` / `2s` while connected without overlapping in-flight VISA queries, automatically stopping on disconnect or error.
+
+![WireBench Real-Time Waveform Plotter](docs/images/wirebench-plot-dark.png)
+
 ---
 
 ## Requirements
@@ -92,9 +100,10 @@ cargo build --release
     ├── main.rs           # App startup, window restoration, save on exit
     ├── settings.rs       # JSON settings I/O & multi-monitor bounds check
     ├── win32.rs          # Win32 HWND extraction (native dialog parent integration)
+    ├── plot/             # Numeric parser, O(1) ring buffer, streaming CSV logger, poll controller
     ├── protocol/         # Delimiter reassembly, control-code/Hex parser, SCPI detection, log store
     ├── transport/        # Serial / TCP / VISA (dynamic DLL loader & Mock backend)
-    └── ui/               # GPUI main view, custom TextInput, Dark/Light themes
+    └── ui/               # GPUI main view, waveform plotter, custom TextInput, Dark/Light themes
 ```
 
 ---

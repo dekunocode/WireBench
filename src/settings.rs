@@ -3,13 +3,16 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::plot::{DEFAULT_POLL_INTERVAL_MS, POLL_INTERVAL_OPTIONS_MS};
 use crate::protocol::{ReceiveDelimiterMode, TextEncoding, TxDelimiter, ViewMode};
 use crate::transport::CommMode;
 use crate::transport::serial::{SerialFlowControl, SerialParity, SerialStopBits};
 use crate::ui::theme::ThemeMode;
 
 pub const MIN_WINDOW_WIDTH: f32 = 960.0;
-pub const MIN_WINDOW_HEIGHT: f32 = 620.0;
+pub const MIN_WINDOW_HEIGHT: f32 = 560.0;
+pub const DEFAULT_WINDOW_WIDTH: f32 = 1240.0;
+pub const DEFAULT_WINDOW_HEIGHT: f32 = 660.0;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 pub struct StoredWindowBounds {
@@ -54,6 +57,7 @@ pub struct AppSettings {
     pub tx_delimiter: TxDelimiter,
     pub show_delimiter_tags: bool,
     pub auto_scroll: bool,
+    pub poll_interval_ms: u64,
 
     // Window
     pub window_bounds: Option<StoredWindowBounds>,
@@ -85,6 +89,7 @@ impl Default for AppSettings {
             tx_delimiter: TxDelimiter::CrLf,
             show_delimiter_tags: true,
             auto_scroll: true,
+            poll_interval_ms: DEFAULT_POLL_INTERVAL_MS,
             window_bounds: None,
         }
     }
@@ -101,7 +106,11 @@ pub fn load_settings_from(path: &Path) -> AppSettings {
     let Ok(raw) = fs::read_to_string(path) else {
         return AppSettings::default();
     };
-    serde_json::from_str(&raw).unwrap_or_default()
+    let mut settings: AppSettings = serde_json::from_str(&raw).unwrap_or_default();
+    if !POLL_INTERVAL_OPTIONS_MS.contains(&settings.poll_interval_ms) {
+        settings.poll_interval_ms = DEFAULT_POLL_INTERVAL_MS;
+    }
+    settings
 }
 
 pub fn save_settings_to(path: &Path, settings: &AppSettings) -> Result<(), String> {
