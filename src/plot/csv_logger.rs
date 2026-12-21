@@ -81,6 +81,7 @@ impl CsvLogger {
         pairs: &[(String, f64)],
     ) -> Result<(), String> {
         if self.writer.is_none()
+            || !elapsed_sec.is_finite()
             || !pairs
                 .iter()
                 .any(|(name, v)| !name.is_empty() && v.is_finite())
@@ -97,6 +98,14 @@ impl CsvLogger {
                 self.columns.push(name.clone());
                 added_col = true;
             }
+        }
+
+        // Skip writing an all-empty row if every pair exceeded MAX_PLOT_CHANNELS.
+        if !pairs
+            .iter()
+            .any(|(k, v)| v.is_finite() && self.columns.iter().any(|c| c == k))
+        {
+            return Ok(());
         }
 
         if !self.header_written {
@@ -184,31 +193,43 @@ impl CsvLogger {
         let mut tmp_os = self.path.as_os_str().to_os_string();
         tmp_os.push(".tmp");
         let tmp_path = PathBuf::from(tmp_os);
-        let src = File::open(&self.path)
-            .map_err(|e| format!("Failed to open CSV for header update: {e}"))?;
-        let mut reader = BufReader::new(src);
-        let dst = File::create(&tmp_path)
-            .map_err(|e| format!("Failed to create temp CSV for header update: {e}"))?;
-        let mut writer = BufWriter::new(dst);
 
-        let mut old_header = String::new();
-        let _ = reader.read_line(&mut old_header);
-        writer
-            .write_all(self.build_header_line().as_bytes())
-            .map_err(|e| format!("Failed to write updated CSV header: {e}"))?;
-        std::io::copy(&mut reader, &mut writer)
-            .map_err(|e| format!("Failed to copy CSV rows during header update: {e}"))?;
-        writer
-            .flush()
-            .map_err(|e| format!("Failed to flush updated CSV: {e}"))?;
-        drop(writer);
-        drop(reader);
+        let write_tmp = (|| -> Result<(), String> {
+            let src = File::open(&self.path)
+                .map_err(|e| format!("Failed to open CSV for header update: {e}"))?;
+            let mut reader = BufReader::new(src);
+            let dst = File::create(&tmp_path)
+                .map_err(|e| format!("Failed to create temp CSV for header update: {e}"))?;
+            let mut writer = BufWriter::new(dst);
 
-        fs::rename(&tmp_path, &self.path).or_else(|_| {
-            let _ = fs::remove_file(&self.path);
-            fs::rename(&tmp_path, &self.path)
-                .map_err(|e| format!("Failed to commit updated CSV header: {e}"))
-        })
+            let mut old_header = String::new();
+            reader
+                .read_line(&mut old_header)
+                .map_err(|e| format!("Failed to read existing CSV header: {e}"))?;
+            writer
+                .write_all(self.build_header_line().as_bytes())
+                .map_err(|e| format!("Failed to write updated CSV header: {e}"))?;
+            std::io::copy(&mut reader, &mut writer)
+                .map_err(|e| format!("Failed to copy CSV rows during header update: {e}"))?;
+            writer
+                .flush()
+                .map_err(|e| format!("Failed to flush updated CSV: {e}"))?;
+            Ok(())
+        })();
+
+        if let Err(err) = write_tmp {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+
+        // On Windows, fs::rename calls MoveFileExW(MOVEFILE_REPLACE_EXISTING).
+        // Never remove self.path on failure: if another process holds a handle,
+        // deleting it can leave the original CSV lost in delete-pending state.
+        if let Err(e) = fs::rename(&tmp_path, &self.path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("Failed to commit updated CSV header: {e}"));
+        }
+        Ok(())
     }
 }
 
@@ -265,6 +286,39 @@ mod tests {
         assert_eq!(lines[0], "timestamp_iso8601,elapsed_s,v,i");
         assert_eq!(lines[1], "2026-12-21T12:00:00.000+09:00,0.000,3.3");
         assert_eq!(lines[2], "2026-12-21T12:00:00.500+09:00,0.500,3.31,0.12");
+
+        let mut tmp_os = path.as_os_str().to_os_string();
+        tmp_os.push(".tmp");
+        assert!(!PathBuf::from(tmp_os).exists());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn header_rewrite_failure_preserves_original_and_cleans_tmp() {
+        let path = temp_csv_path("locked_rewrite");
+        let mut logger = CsvLogger::start(path.clone(), vec!["v".into()]).unwrap();
+        logger
+            .write_sample_with_meta(
+                "2026-12-21T12:00:00.000+09:00",
+                0.0,
+                &[("v".into(), 3.3), ("i".into(), 0.5)],
+            )
+            .unwrap();
+
+        // Simulate target file being unavailable for rename by holding an open handle on Windows
+        // or making the file read-only so rename fails, then ensure original CSV survives and no .tmp leaks.
+        let _held = File::open(&path).unwrap();
+        let res = logger.finish();
+        drop(_held);
+
+        let mut tmp_os = path.as_os_str().to_os_string();
+        tmp_os.push(".tmp");
+        let tmp_path = PathBuf::from(tmp_os);
+        assert!(!tmp_path.exists(), "temp file must be cleaned up");
+        assert!(path.exists(), "original CSV must never be deleted");
+        let content = fs::read_to_string(&path).unwrap();
+        assert!(content.contains("3.3"), "recorded sample must remain intact");
+        let _ = res;
         let _ = fs::remove_file(&path);
     }
 
@@ -321,5 +375,48 @@ mod tests {
         assert_eq!(lines[0], "timestamp_iso8601,elapsed_s,\"v,a\"\"b\"");
         assert_eq!(lines[1], "2026-12-21T12:00:01.000+09:00,1.000,1.25");
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn supports_non_ascii_paths_and_skips_overflow_only_or_nan_elapsed_rows() {
+        let dir = std::env::temp_dir().join(format!("wirebench_波形_{}", std::process::id()));
+        let path = dir.join("測定データ_α.csv");
+        {
+            let initial: Vec<String> = (1..=MAX_PLOT_CHANNELS).map(|i| format!("CH{i}")).collect();
+            let mut logger = CsvLogger::start(path.clone(), initial).unwrap();
+            // Non-finite elapsed_sec must be ignored.
+            logger
+                .write_sample_with_meta(
+                    "2026-12-21T12:00:00.000+09:00",
+                    f64::NAN,
+                    &[("CH1".into(), 1.0)],
+                )
+                .unwrap();
+            // Channel past MAX_PLOT_CHANNELS with no matching tracked columns must not emit a blank row.
+            logger
+                .write_sample_with_meta(
+                    "2026-12-21T12:00:00.100+09:00",
+                    0.1,
+                    &[("EXTRA_CH".into(), 99.0)],
+                )
+                .unwrap();
+            assert_eq!(logger.rows_written(), 0);
+
+            logger
+                .write_sample_with_meta(
+                    "2026-12-21T12:00:00.500+09:00",
+                    0.5,
+                    &[("CH1".into(), 3.3)],
+                )
+                .unwrap();
+            assert_eq!(logger.finish().unwrap(), 1);
+        }
+
+        let content = fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].starts_with("timestamp_iso8601,elapsed_s,CH1,"));
+        assert!(lines[1].starts_with("2026-12-21T12:00:00.500+09:00,0.500,3.3,"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

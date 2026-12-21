@@ -81,10 +81,10 @@ fn paint_waveform_chart(
     };
 
     let y_scale = compute_nice_y_axis(y_min_raw, y_max_raw, 5);
-    let y_span = (y_scale.max - y_scale.min).max(1e-12);
 
     let x_span_raw = x_max_raw - x_min_raw;
-    let (x_min, x_max) = if x_span_raw <= 1e-9 {
+    let is_single_x = x_span_raw <= 1e-9;
+    let (x_min, x_max) = if is_single_x {
         (x_min_raw, x_min_raw + 1.0)
     } else {
         (x_min_raw, x_max_raw)
@@ -100,7 +100,7 @@ fn paint_waveform_chart(
     let inner_pad_y = 4.0_f32;
     let usable_h = (plot_h - inner_pad_y * 2.0).max(2.0);
     for &tick in &y_scale.ticks {
-        let norm = ((tick - y_scale.min) / y_span).clamp(0.0, 1.0) as f32;
+        let norm = normalize_axis(tick, y_scale.min, y_scale.max);
         let py = (plot_y + inner_pad_y + usable_h * (1.0 - norm)).round();
 
         window.paint_quad(fill(
@@ -144,7 +144,11 @@ fn paint_waveform_chart(
             ));
         }
 
-        let t_val = x_min + x_span * frac as f64;
+        let t_val = if x_span.is_finite() {
+            x_min + x_span * frac as f64
+        } else {
+            x_min * (1.0 - frac as f64) + x_max * frac as f64
+        };
         let label = format!("{t_val:.1}s");
         let run = TextRun {
             len: label.len(),
@@ -186,12 +190,12 @@ fn paint_waveform_chart(
                 continue;
             }
             let to_screen = |x: f64, y: f64| -> (f32, f32) {
-                let nx = if x_span_raw <= 1e-9 {
+                let nx = if is_single_x {
                     0.5
                 } else {
-                    ((x - x_min) / x_span).clamp(0.0, 1.0)
-                } as f32;
-                let ny = ((y - y_scale.min) / y_span).clamp(0.0, 1.0) as f32;
+                    normalize_axis(x, x_min, x_max)
+                };
+                let ny = normalize_axis(y, y_scale.min, y_scale.max);
                 let sx = plot_x + 2.0 + (plot_w - 4.0).max(1.0) * nx;
                 let sy = plot_y + inner_pad_y + usable_h * (1.0 - ny);
                 (sx, sy)
@@ -249,6 +253,32 @@ fn paint_marker_dot(cx_px: f32, cy_px: f32, color: Hsla, window: &mut Window) {
         Bounds::new(point(px(cx_px - 2.5), px(cy_px - 2.5)), size(px(5.0), px(5.0))),
         color,
     ));
+}
+
+fn normalize_axis(value: f64, min: f64, max: f64) -> f32 {
+    if !value.is_finite() || !min.is_finite() || !max.is_finite() || max <= min {
+        return 0.5;
+    }
+    let span = max - min;
+    let ratio = if span.is_finite() && span > 0.0 {
+        let delta = value - min;
+        if delta.is_finite() {
+            delta / span
+        } else {
+            (value * 0.5 - min * 0.5) / (max * 0.5 - min * 0.5)
+        }
+    } else {
+        let half_span = max * 0.5 - min * 0.5;
+        if !half_span.is_finite() || half_span <= 0.0 {
+            return 0.5;
+        }
+        (value * 0.5 - min * 0.5) / half_span
+    };
+    if ratio.is_finite() {
+        ratio.clamp(0.0, 1.0) as f32
+    } else {
+        0.5
+    }
 }
 
 /// Preserves waveform peaks while capping rendered polyline vertices to ~2 per horizontal pixel.
@@ -309,5 +339,16 @@ mod tests {
             assert!(w[0].0 <= w[1].0, "decimated X order must remain monotonic");
         }
         assert_eq!(dec.last(), pts.last());
+    }
+
+    #[test]
+    fn normalize_axis_is_always_finite_for_extremes_and_subnormals() {
+        assert_eq!(normalize_axis(0.0, -1e308, 1e308), 0.5);
+        assert_eq!(normalize_axis(-1e308, -1e308, 1e308), 0.0);
+        assert_eq!(normalize_axis(1e308, -1e308, 1e308), 1.0);
+        assert!((normalize_axis(1.5e-15, 1e-15, 2e-15) - 0.5).abs() < 1e-6);
+        assert!((normalize_axis(5e-324, 0.0, 1e-323) - 0.5).abs() < 0.1);
+        assert_eq!(normalize_axis(f64::NAN, 0.0, 1.0), 0.5);
+        assert_eq!(normalize_axis(1.0, 1.0, 1.0), 0.5);
     }
 }

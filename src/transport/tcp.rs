@@ -11,6 +11,7 @@ use super::TransportEvent;
 
 pub struct TcpConnection {
     stream: Arc<Mutex<TcpStream>>,
+    events: Sender<TransportEvent>,
     stop: Arc<AtomicBool>,
     reader_thread: Option<JoinHandle<()>>,
     endpoint: String,
@@ -45,6 +46,7 @@ impl TcpConnection {
             .try_clone()
             .map_err(|e| format!("Failed to clone TCP stream: {e}"))?;
         let stream_arc = Arc::new(Mutex::new(stream));
+        let events_close = events.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_reader = Arc::clone(&stop);
         let endpoint_label = endpoint.clone();
@@ -92,6 +94,7 @@ impl TcpConnection {
 
         Ok(Self {
             stream: stream_arc,
+            events: events_close,
             stop,
             reader_thread: Some(reader_thread),
             endpoint,
@@ -115,6 +118,7 @@ impl TcpConnection {
 
     pub fn close(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        self.events.close();
         if let Ok(s) = self.stream.lock() {
             let _ = s.shutdown(Shutdown::Both);
         }
@@ -181,9 +185,11 @@ mod tests {
         let mut conn =
             TcpConnection::connect("127.0.0.1", port, Duration::from_secs(2), tx).unwrap();
         std::thread::sleep(Duration::from_millis(50));
-        // Closing/dropping the receiver before closing the connection unblocks send_blocking.
-        drop(rx);
+        // Even while the receiver is still alive (e.g. still held inside a queued GPUI Task),
+        // close() must synchronously close the channel so send_blocking unblocks without deadlock.
         conn.close();
+        assert!(rx.is_closed());
+        drop(rx);
         server.join().unwrap();
     }
 }

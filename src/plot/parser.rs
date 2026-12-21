@@ -36,7 +36,7 @@ fn parse_flat_json(trimmed: &str) -> Vec<(String, f64)> {
     let mut out = Vec::new();
     for (k, v) in map {
         let key = k.trim();
-        if key.is_empty() {
+        if key.is_empty() || key.chars().any(char::is_control) {
             continue;
         }
         if let Some(num) = v.as_f64()
@@ -181,8 +181,9 @@ mod tests {
 
     #[test]
     fn parses_flat_json_numeric_fields_only() {
-        let parsed =
-            parse_numeric_line(r#"{"temp": 25.4, "v": 3.31, "status": "ok", "nested": {"x": 1}}"#);
+        let parsed = parse_numeric_line(
+            r#"{"temp": 25.4, "v": 3.31, "status": "ok", "bad\nkey": 9.9, "nested": {"x": 1}}"#,
+        );
         assert_eq!(parsed, vec![("temp".into(), 25.4), ("v".into(), 3.31)]);
     }
 

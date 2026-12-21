@@ -246,6 +246,7 @@ fn parse_friendly_com_caption(caption: &str) -> Option<(String, String)> {
 
 pub struct SerialConnection {
     writer: Arc<Mutex<Box<dyn SerialPort>>>,
+    events: Sender<TransportEvent>,
     stop: Arc<AtomicBool>,
     reader_thread: Option<JoinHandle<()>>,
 }
@@ -281,6 +282,7 @@ impl SerialConnection {
             .try_clone()
             .map_err(|e| format!("Failed to clone serial handle: {e}"))?;
         let writer = Arc::new(Mutex::new(port));
+        let events_close = events.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_reader = Arc::clone(&stop);
         let port_label = config.port_name.clone();
@@ -321,6 +323,7 @@ impl SerialConnection {
 
         Ok(Self {
             writer,
+            events: events_close,
             stop,
             reader_thread: Some(reader_thread),
         })
@@ -357,6 +360,7 @@ impl SerialConnection {
 
     pub fn close(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        self.events.close();
         if let Some(handle) = self.reader_thread.take() {
             let _ = handle.join();
         }

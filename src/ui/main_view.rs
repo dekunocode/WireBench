@@ -76,6 +76,7 @@ pub struct MainView {
     // Event pump & frame assembler
     frame_assembler: ReceiveFrameAssembler,
     flush_generation: u64,
+    flush_task: Option<Task<()>>,
     pump_task: Option<Task<()>>,
 
     // Counters
@@ -247,6 +248,7 @@ impl MainView {
             serial_ports: Vec::new(),
             frame_assembler: ReceiveFrameAssembler::default(),
             flush_generation: 0,
+            flush_task: None,
             pump_task: None,
             rx_bytes: 0,
             tx_bytes: 0,
@@ -321,6 +323,8 @@ impl MainView {
         self.visa_busy = false;
         self.poll_ctrl.stop();
         self.poll_task = None;
+        self.flush_generation = self.flush_generation.wrapping_add(1);
+        self.flush_task = None;
         // Drop the receiver task BEFORE closing Serial/TCP so any blocked send_blocking
         // in the reader thread unblocks immediately instead of deadlocking join().
         self.pump_task = None;
@@ -338,6 +342,13 @@ impl MainView {
     }
 
     pub fn shutdown_and_save(&mut self, bounds: StoredWindowBounds) {
+        if self.settings.view_mode != ViewMode::Hex
+            && self.csv_logger.is_some()
+            && let Some(frame) = self.frame_assembler.flush_pending(self.settings.rx_delimiter)
+        {
+            let decoded = self.settings.encoding.decode(&frame.payload);
+            self.ingest_numeric_text(&decoded);
+        }
         self.close_active_connection();
         if let Some(mut logger) = self.csv_logger.take() {
             let _ = logger.finish();
@@ -432,20 +443,22 @@ impl MainView {
     fn schedule_auto_frame_flush(&mut self, cx: &mut Context<Self>) {
         self.flush_generation = self.flush_generation.wrapping_add(1);
         let flush_gen = self.flush_generation;
-        cx.spawn(async move |this, cx| {
+        self.flush_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(200))
                 .await;
             let _ = this.update(cx, |view, cx| {
                 if view.flush_generation == flush_gen {
+                    view.flush_task = None;
                     view.flush_pending_frame(cx);
                 }
             });
-        })
-        .detach();
+        }));
     }
 
     fn flush_pending_frame(&mut self, cx: &mut Context<Self>) {
+        self.flush_generation = self.flush_generation.wrapping_add(1);
+        self.flush_task = None;
         if let Some(frame) = self.frame_assembler.flush_pending(self.settings.rx_delimiter) {
             self.emit_received_frame(&frame.payload, frame.delimiter_tag);
             self.scroll_log_to_bottom_if_auto();
@@ -537,6 +550,8 @@ impl MainView {
             return;
         }
         self.active_dropdown = None;
+        self.flush_generation = self.flush_generation.wrapping_add(1);
+        self.flush_task = None;
         self.frame_assembler.clear();
         self.settings.mode = mode;
         save_settings(&self.settings);
@@ -884,7 +899,7 @@ impl MainView {
         let Some(tick_gen) = self.poll_ctrl.start(true) else {
             return;
         };
-        let interval_ms = self.settings.poll_interval_ms;
+        let interval_ms = self.settings.poll_interval_ms.max(50);
         self.append_log(
             LogCategory::System,
             format!(
@@ -904,11 +919,13 @@ impl MainView {
                         .evaluate_tick(tick_gen, view.is_connected(), in_flight)
                     {
                         PollTickAction::Stop => {
-                            view.poll_task = None;
+                            if !view.poll_ctrl.is_active() {
+                                view.poll_task = None;
+                            }
                             cx.notify();
                             None
                         }
-                        PollTickAction::SkipInFlight => Some(view.settings.poll_interval_ms),
+                        PollTickAction::SkipInFlight => Some(view.settings.poll_interval_ms.max(50)),
                         PollTickAction::Send => {
                             let cur_cmd = view.composer_input.read(cx).text().trim().to_string();
                             if cur_cmd.is_empty() {
@@ -925,7 +942,7 @@ impl MainView {
                                 );
                                 return None;
                             }
-                            Some(view.settings.poll_interval_ms)
+                            Some(view.settings.poll_interval_ms.max(50))
                         }
                     }
                 });
@@ -976,10 +993,15 @@ impl MainView {
     }
 
     fn connect(&mut self, cx: &mut Context<Self>) {
-        if self.is_connected() || self.is_connecting || self.visa_busy {
+        if self.is_connected()
+            || self.is_connecting
+            || (self.settings.mode == CommMode::Visa && self.visa_busy)
+        {
             return;
         }
         self.active_dropdown = None;
+        self.flush_generation = self.flush_generation.wrapping_add(1);
+        self.flush_task = None;
         self.frame_assembler.clear();
         self.rx_bytes = 0;
         self.tx_bytes = 0;
@@ -1026,7 +1048,7 @@ impl MainView {
             CommMode::Tcp => {
                 let host = self.tcp_host_input.read(cx).text().trim().to_string();
                 let port_str = self.tcp_port_input.read(cx).text().trim().to_string();
-                let Ok(port) = port_str.parse::<u16>() else {
+                let Some(port) = port_str.parse::<u16>().ok().filter(|&p| p > 0) else {
                     self.append_log(
                         LogCategory::Error,
                         format!("Invalid TCP port: '{port_str}'"),
@@ -2347,8 +2369,15 @@ impl MainView {
                 div()
                     .flex()
                     .items_center()
+                    .flex_wrap()
                     .gap(px(6.0))
-                    .child(div().w(px(164.0)).child(self.search_input.clone()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(110.0))
+                            .max_w(px(180.0))
+                            .child(self.search_input.clone()),
+                    )
                     .child(
                         filter_chip("flt-rx", "RX", self.logs.filter_rx, t.rx_color, t.rx_bg, t)
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -2489,6 +2518,8 @@ impl MainView {
                         small_button("clear-log-btn", "Clear", false, true, t).on_click(
                             cx.listener(|this, _, _, cx| {
                                 this.logs.clear();
+                                this.flush_generation = this.flush_generation.wrapping_add(1);
+                                this.flush_task = None;
                                 this.frame_assembler.clear();
                                 cx.notify();
                             }),
@@ -2698,7 +2729,11 @@ impl MainView {
         let canvas_data = PlotCanvasData::from_store(&self.plot_store, t);
 
         let status_summary = if channels.is_empty() {
-            "Waiting for numeric RX (+3.30E+00, key:val, JSON, CSV)".to_string()
+            if paused {
+                "PAUSED · Waiting for numeric RX".to_string()
+            } else {
+                "Waiting for numeric RX".to_string()
+            }
         } else {
             format!(
                 "{} ch · {} pts{}",
@@ -2795,13 +2830,17 @@ impl MainView {
                     .gap(px(8.0))
                     .child(
                         div()
+                            .flex_1()
                             .flex()
                             .items_center()
                             .gap(px(10.0))
                             .min_w_0()
-                            .child(section_title("WAVEFORM PLOT", t))
+                            .overflow_hidden()
+                            .child(div().flex_shrink_0().child(section_title("WAVEFORM PLOT", t)))
                             .child(
                                 div()
+                                    .min_w_0()
+                                    .overflow_hidden()
                                     .font_family("Consolas")
                                     .text_size(px(11.0))
                                     .text_color(if paused { t.warning } else { t.text_muted })
@@ -3436,6 +3475,7 @@ fn small_button(
 ) -> gpui::Stateful<gpui::Div> {
     let mut el = div()
         .id(id.into())
+        .flex_shrink_0()
         .h(px(26.0))
         .px(px(8.0))
         .rounded(px(5.0))
@@ -3480,6 +3520,7 @@ fn filter_chip(
 ) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
+        .flex_shrink_0()
         .h(px(26.0))
         .px(px(8.0))
         .rounded(px(5.0))

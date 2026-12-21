@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize};
 use crate::plot::{DEFAULT_POLL_INTERVAL_MS, POLL_INTERVAL_OPTIONS_MS};
 use crate::protocol::{ReceiveDelimiterMode, TextEncoding, TxDelimiter, ViewMode};
 use crate::transport::CommMode;
-use crate::transport::serial::{SerialFlowControl, SerialParity, SerialStopBits};
+use crate::transport::serial::{
+    DATA_BITS_OPTIONS, SerialFlowControl, SerialParity, SerialStopBits,
+};
 use crate::ui::theme::ThemeMode;
 
 pub const MIN_WINDOW_WIDTH: f32 = 960.0;
@@ -107,6 +109,19 @@ pub fn load_settings_from(path: &Path) -> AppSettings {
         return AppSettings::default();
     };
     let mut settings: AppSettings = serde_json::from_str(&raw).unwrap_or_default();
+    let defaults = AppSettings::default();
+    if settings.serial_baud_rate == 0 {
+        settings.serial_baud_rate = defaults.serial_baud_rate;
+    }
+    if !DATA_BITS_OPTIONS.contains(&settings.serial_data_bits) {
+        settings.serial_data_bits = defaults.serial_data_bits;
+    }
+    if settings.tcp_port == 0 {
+        settings.tcp_port = defaults.tcp_port;
+    }
+    if settings.visa_timeout_ms == 0 {
+        settings.visa_timeout_ms = defaults.visa_timeout_ms;
+    }
     if !POLL_INTERVAL_OPTIONS_MS.contains(&settings.poll_interval_ms) {
         settings.poll_interval_ms = DEFAULT_POLL_INTERVAL_MS;
     }
@@ -119,12 +134,18 @@ pub fn save_settings_to(path: &Path, settings: &AppSettings) -> Result<(), Strin
     }
     let json = serde_json::to_string_pretty(settings)
         .map_err(|e| format!("Failed to serialize settings: {e}"))?;
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, json).map_err(|e| format!("Failed to write temp settings: {e}"))?;
-    fs::rename(&tmp, path).or_else(|_| {
-        let _ = fs::remove_file(path);
-        fs::rename(&tmp, path).map_err(|e| format!("Failed to commit settings: {e}"))
-    })
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(".tmp");
+    let tmp = PathBuf::from(tmp_os);
+    if let Err(e) = fs::write(&tmp, json) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("Failed to write temp settings: {e}"));
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("Failed to commit settings: {e}"));
+    }
+    Ok(())
 }
 
 pub fn load_settings() -> AppSettings {
@@ -140,7 +161,15 @@ pub fn resolve_window_bounds(
     displays: &[(f32, f32, f32, f32)],
 ) -> Option<StoredWindowBounds> {
     let mut b = stored?;
-    if !b.x.is_finite() || !b.y.is_finite() || !b.width.is_finite() || !b.height.is_finite() {
+    if !b.x.is_finite()
+        || !b.y.is_finite()
+        || !b.width.is_finite()
+        || !b.height.is_finite()
+        || b.width <= 0.0
+        || b.height <= 0.0
+        || b.width > 16_384.0
+        || b.height > 16_384.0
+    {
         return None;
     }
     b.width = b.width.max(MIN_WINDOW_WIDTH);
@@ -187,6 +216,50 @@ mod tests {
         fs::write(&path, "{not valid json").unwrap();
         let loaded = load_settings_from(&path);
         assert_eq!(loaded, AppSettings::default());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn out_of_range_settings_and_extreme_bounds_are_sanitized() {
+        let dir = std::env::temp_dir().join(format!("wirebench_range_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("settings.json");
+        fs::write(
+            &path,
+            r#"{
+                "serial_baud_rate": 0,
+                "serial_data_bits": 99,
+                "tcp_port": 0,
+                "visa_timeout_ms": 0,
+                "poll_interval_ms": 0
+            }"#,
+        )
+        .unwrap();
+        let loaded = load_settings_from(&path);
+        let defaults = AppSettings::default();
+        assert_eq!(loaded.serial_baud_rate, defaults.serial_baud_rate);
+        assert_eq!(loaded.serial_data_bits, defaults.serial_data_bits);
+        assert_eq!(loaded.tcp_port, defaults.tcp_port);
+        assert_eq!(loaded.visa_timeout_ms, defaults.visa_timeout_ms);
+        assert_eq!(loaded.poll_interval_ms, DEFAULT_POLL_INTERVAL_MS);
+
+        let displays = [(0.0, 0.0, 1920.0, 1080.0)];
+        let huge = StoredWindowBounds {
+            x: -1e9,
+            y: 0.0,
+            width: 2e9,
+            height: 800.0,
+            maximized: false,
+        };
+        assert_eq!(resolve_window_bounds(Some(huge), &displays), None);
+        let neg = StoredWindowBounds {
+            x: 100.0,
+            y: 100.0,
+            width: -500.0,
+            height: 600.0,
+            maximized: false,
+        };
+        assert_eq!(resolve_window_bounds(Some(neg), &displays), None);
         let _ = fs::remove_dir_all(&dir);
     }
 }

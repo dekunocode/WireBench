@@ -148,7 +148,7 @@ impl PlotStore {
         }
         let mut added = false;
         for (name, val) in pairs {
-            if !val.is_finite() {
+            if name.is_empty() || !val.is_finite() {
                 continue;
             }
             if let Some(ch) = self.channels.iter_mut().find(|c| c.name == *name) {

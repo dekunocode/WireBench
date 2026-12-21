@@ -125,37 +125,99 @@ pub fn compute_nice_y_axis(raw_min: f64, raw_max: f64, target_ticks: usize) -> A
     };
 
     let span = hi - lo;
-    let (padded_lo, padded_hi) = if span <= f64::EPSILON * lo.abs().max(1.0) * 16.0 {
-        let pad = (lo.abs() * 0.05).max(0.5);
-        (lo - pad, hi + pad)
-    } else {
-        let pad = span * 0.08;
-        (lo - pad, hi + pad)
-    };
-
-    let range = nice_number(padded_hi - padded_lo, false);
-    let step = nice_number(range / (target - 1) as f64, true);
-    if !step.is_finite() || step <= 0.0 {
+    // Handle spans that overflow f64 (e.g. -1e308 .. +1e308) without producing Inf/NaN.
+    if !span.is_finite() {
+        let mid = lo * 0.5 + hi * 0.5;
+        let q1 = lo * 0.5 + mid * 0.5;
+        let q3 = mid * 0.5 + hi * 0.5;
         return AxisScale {
-            min: padded_lo,
-            max: padded_hi,
-            ticks: vec![padded_lo, (padded_lo + padded_hi) * 0.5, padded_hi],
+            min: lo,
+            max: hi,
+            ticks: vec![lo, q1, mid, q3, hi],
         };
     }
 
-    let graph_min = (padded_lo / step).floor() * step;
-    let graph_max = (padded_hi / step).ceil() * step;
+    let scale_mag = lo.abs().max(hi.abs());
+    let (padded_lo, padded_hi) = if span == 0.0 || span <= f64::EPSILON * scale_mag * 16.0 {
+        let pad = if scale_mag == 0.0 {
+            0.5
+        } else {
+            (scale_mag * 0.05).max(f64::MIN_POSITIVE * 16.0)
+        };
+        (
+            if (lo - pad).is_finite() { lo - pad } else { lo },
+            if (hi + pad).is_finite() { hi + pad } else { hi },
+        )
+    } else {
+        let pad = span * 0.08;
+        (
+            if (lo - pad).is_finite() { lo - pad } else { lo },
+            if (hi + pad).is_finite() { hi + pad } else { hi },
+        )
+    };
 
+    let padded_span = padded_hi - padded_lo;
+    if !padded_span.is_finite() || padded_span <= 0.0 {
+        let mid = padded_lo * 0.5 + padded_hi * 0.5;
+        return if padded_lo < padded_hi {
+            AxisScale {
+                min: padded_lo,
+                max: padded_hi,
+                ticks: vec![padded_lo, mid, padded_hi],
+            }
+        } else {
+            AxisScale {
+                min: 0.0,
+                max: 1.0,
+                ticks: vec![0.0, 0.5, 1.0],
+            }
+        };
+    }
+
+    let range = nice_number(padded_span, false);
+    let step = nice_number(range / (target - 1) as f64, true);
+    if !range.is_finite() || !step.is_finite() || step <= 0.0 {
+        let mid = padded_lo * 0.5 + padded_hi * 0.5;
+        return AxisScale {
+            min: padded_lo,
+            max: padded_hi,
+            ticks: vec![padded_lo, mid, padded_hi],
+        };
+    }
+
+    let min_idx = (padded_lo / step).floor();
+    let max_idx = (padded_hi / step).ceil();
+    let graph_min = min_idx * step;
+    let graph_max = max_idx * step;
+
+    if !graph_min.is_finite()
+        || !graph_max.is_finite()
+        || !(graph_max - graph_min).is_finite()
+        || graph_max <= graph_min
+    {
+        let mid = padded_lo * 0.5 + padded_hi * 0.5;
+        return AxisScale {
+            min: padded_lo,
+            max: padded_hi,
+            ticks: vec![padded_lo, mid, padded_hi],
+        };
+    }
+
+    let tick_count = (max_idx - min_idx).round();
     let mut ticks = Vec::new();
-    let mut v = graph_min;
-    let limit = graph_max + step * 0.25;
-    while v <= limit && ticks.len() < 16 {
-        let snapped = if v.abs() < step * 1e-9 { 0.0 } else { v };
-        ticks.push(snapped);
-        v += step;
+    if tick_count.is_finite() && (1.0..=15.0).contains(&tick_count) {
+        let n = tick_count as usize;
+        for i in 0..=n {
+            let v = graph_min + step * i as f64;
+            if v.is_finite() {
+                let snapped = if v.abs() < step * 1e-9 { 0.0 } else { v };
+                ticks.push(snapped.clamp(graph_min, graph_max));
+            }
+        }
     }
     if ticks.len() < 2 {
-        ticks = vec![graph_min, graph_max];
+        let mid = graph_min * 0.5 + graph_max * 0.5;
+        ticks = vec![graph_min, mid, graph_max];
     }
 
     AxisScale {
@@ -167,10 +229,14 @@ pub fn compute_nice_y_axis(raw_min: f64, raw_max: f64, target_ticks: usize) -> A
 
 fn nice_number(range: f64, round: bool) -> f64 {
     if range <= 0.0 || !range.is_finite() {
-        return 1.0;
+        return f64::NAN;
     }
     let exponent = range.log10().floor();
-    let fraction = range / 10_f64.powf(exponent);
+    let pow10 = 10_f64.powf(exponent);
+    if !pow10.is_finite() || pow10 == 0.0 {
+        return f64::NAN;
+    }
+    let fraction = range / pow10;
     let nice_fraction = if round {
         if fraction < 1.5 {
             1.0
@@ -190,7 +256,12 @@ fn nice_number(range: f64, round: bool) -> f64 {
     } else {
         10.0
     };
-    nice_fraction * 10_f64.powf(exponent)
+    let result = nice_fraction * pow10;
+    if result.is_finite() && result > 0.0 {
+        result
+    } else {
+        f64::NAN
+    }
 }
 
 pub fn format_axis_value(val: f64) -> String {
@@ -284,5 +355,44 @@ mod tests {
         let neg = compute_nice_y_axis(-10.0, -2.0, 5);
         assert!(neg.min <= -10.0);
         assert!(neg.max >= -2.0);
+    }
+
+    #[test]
+    fn nice_y_axis_handles_extremes_subnormals_and_non_finite() {
+        let cases = [
+            (f64::NAN, 1.0),
+            (0.0, f64::INFINITY),
+            (f64::NEG_INFINITY, f64::INFINITY),
+            (-1e308, 1e308),
+            (f64::MIN, f64::MAX),
+            (1.79e308, 1.79e308),
+            (0.0, 1e308),
+            (0.0, 0.0),
+            (1e-15, 2e-15),
+            (1e-9, 1e-9),
+            (5e-324, 1e-322),
+            (f64::MIN_POSITIVE, f64::MIN_POSITIVE),
+        ];
+        for (lo, hi) in cases {
+            let scale = compute_nice_y_axis(lo, hi, 5);
+            assert!(scale.min.is_finite(), "min must be finite for ({lo}, {hi})");
+            assert!(scale.max.is_finite(), "max must be finite for ({lo}, {hi})");
+            assert!(
+                scale.max > scale.min,
+                "max must exceed min for ({lo}, {hi}): {}..{}",
+                scale.min,
+                scale.max
+            );
+            assert!(scale.ticks.len() >= 2);
+            for &tick in &scale.ticks {
+                assert!(tick.is_finite());
+                assert!(tick >= scale.min && tick <= scale.max);
+            }
+        }
+
+        // Small micro/femto signals must not be flattened into [-0.5, 0.5].
+        let femto = compute_nice_y_axis(1e-15, 2e-15, 5);
+        assert!(femto.min <= 1e-15 && femto.max >= 2e-15);
+        assert!(femto.max - femto.min < 1e-14);
     }
 }

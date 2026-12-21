@@ -114,7 +114,7 @@ impl VisaApi {
 
     fn describe_status(&self, obj: ViObject, status: ViStatus) -> String {
         if let Some(desc_fn) = self.vi_status_desc {
-            let mut buf = [0u8; 256];
+            let mut buf = [0u8; 512];
             let rc = unsafe { desc_fn(obj, status, buf.as_mut_ptr().cast::<c_char>()) };
             if rc >= 0 {
                 let text = c_buf_to_string(&buf).trim().to_string();
@@ -476,6 +476,9 @@ impl VisaSession for NativeVisaSession {
     }
 
     fn write(&mut self, data: &[u8]) -> Result<usize, VisaError> {
+        if data.is_empty() {
+            return Ok(0);
+        }
         let len = ViUInt32::try_from(data.len())
             .map_err(|_| VisaError::Io("VISA write payload exceeds 4 GiB limit.".into()))?;
         let mut ret_cnt: ViUInt32 = 0;
