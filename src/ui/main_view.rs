@@ -24,7 +24,7 @@ use crate::protocol::{
 };
 use crate::settings::{
     AppSettings, CommandPreset, ConnectionProfile, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH,
-    StoredWindowBounds, save_settings,
+    StoredWindowBounds, default_presets_for_mode, save_settings,
 };
 use crate::transport::serial::{
     BAUD_RATES, DATA_BITS_OPTIONS, SerialConfig, SerialConnection, SerialFlowControl, SerialParity,
@@ -836,10 +836,11 @@ impl MainView {
         } else {
             raw_label
         };
+        let mode = self.settings.mode;
         let list = self
             .settings
             .custom_presets
-            .get_or_insert_with(|| self.settings.active_presets());
+            .get_or_insert_with(|| default_presets_for_mode(mode));
         list.push(CommandPreset { label, command: cmd });
         self.preset_label_input.update(cx, |i, cx| i.clear(cx));
         self.preset_cmd_input.update(cx, |i, cx| i.clear(cx));
@@ -848,10 +849,11 @@ impl MainView {
     }
 
     fn delete_custom_preset(&mut self, idx: usize, cx: &mut Context<Self>) {
+        let mode = self.settings.mode;
         let list = self
             .settings
             .custom_presets
-            .get_or_insert_with(|| self.settings.active_presets());
+            .get_or_insert_with(|| default_presets_for_mode(mode));
         if idx < list.len() {
             list.remove(idx);
             save_settings(&self.settings);
@@ -3293,10 +3295,10 @@ impl MainView {
                         )
                         .child(
                             div()
+                                .id("log-inspector-body")
                                 .w_full()
                                 .max_h(px(72.0))
                                 .overflow_y_scroll()
-                                .id("log-inspector-body")
                                 .px(px(8.0))
                                 .py(px(5.0))
                                 .rounded(px(4.0))
@@ -3547,10 +3549,23 @@ impl MainView {
                     .w_full()
                     .px(px(4.0))
                     .py(px(2.0))
+                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                        if !*hovered && this.plot_hover_t.is_some() {
+                            this.plot_hover_t = None;
+                            cx.notify();
+                        }
+                    }))
                     .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
                         let Some(pb) = this.plot_canvas_bounds.get() else {
                             return;
                         };
+                        if !pb.contains(&event.position) {
+                            if this.plot_hover_t.is_some() {
+                                this.plot_hover_t = None;
+                                cx.notify();
+                            }
+                            return;
+                        }
                         let Some((x_min, x_max, _, _)) = this
                             .plot_store
                             .visible_bounds_in_window(this.settings.plot_time_window.seconds())

@@ -456,4 +456,46 @@ mod tests {
         s.profiles.push(prof);
         assert_eq!(s.profiles.len(), 1);
     }
+
+    #[test]
+    fn empty_custom_presets_persist_without_resurrecting_defaults_and_profiles_sanitize() {
+        let dir = std::env::temp_dir().join(format!("wirebench_presets_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("settings.json");
+        let s = AppSettings {
+            custom_presets: Some(Vec::new()),
+            profiles: vec![
+                ConnectionProfile {
+                    name: "   ".into(),
+                    ..ConnectionProfile::default()
+                },
+                ConnectionProfile {
+                    name: "BadParams".into(),
+                    serial_baud_rate: 0,
+                    serial_data_bits: 99,
+                    tcp_port: 0,
+                    visa_timeout_ms: 0,
+                    poll_interval_ms: 0,
+                    ..ConnectionProfile::default()
+                },
+            ],
+            ..AppSettings::default()
+        };
+        save_settings_to(&path, &s).unwrap();
+
+        let loaded = load_settings_from(&path);
+        assert_eq!(loaded.custom_presets, Some(Vec::new()));
+        assert!(loaded.active_presets().is_empty());
+
+        let defaults = AppSettings::default();
+        assert_eq!(loaded.profiles.len(), 1);
+        let p = &loaded.profiles[0];
+        assert_eq!(p.name, "BadParams");
+        assert_eq!(p.serial_baud_rate, defaults.serial_baud_rate);
+        assert_eq!(p.serial_data_bits, defaults.serial_data_bits);
+        assert_eq!(p.tcp_port, defaults.tcp_port);
+        assert_eq!(p.visa_timeout_ms, defaults.visa_timeout_ms);
+        assert_eq!(p.poll_interval_ms, DEFAULT_POLL_INTERVAL_MS);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

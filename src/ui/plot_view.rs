@@ -439,7 +439,13 @@ fn paint_waveform_chart(
             }
         }
 
-        // Paint Cursor A & Cursor B lines
+        // Paint Cursor A & Cursor B lines (move tags to bottom when delta badge occupies top-left)
+        let has_delta_badge = data.cursor_a_t.is_some() && data.cursor_b_t.is_some();
+        let cursor_tag_y = if has_delta_badge {
+            (plot_y + plot_h - 17.0).max(plot_y + 3.0)
+        } else {
+            plot_y + 3.0
+        };
         if let Some(ta) = data.cursor_a_t
             && ta >= x_min
             && ta <= x_max
@@ -449,7 +455,12 @@ fn paint_waveform_chart(
                 Bounds::new(point(px(sx), px(plot_y)), size(px(1.5), px(plot_h))),
                 t.accent,
             ));
-            paint_cursor_tag("A", sx + 3.0, plot_y + 3.0, t.accent, t.accent_text, &mono_font, window, cx);
+            let tag_x = if sx + 17.0 <= plot_x + plot_w {
+                sx + 3.0
+            } else {
+                (sx - 17.0).max(plot_x + 2.0)
+            };
+            paint_cursor_tag("A", tag_x, cursor_tag_y, t.accent, t.accent_text, &mono_font, window, cx);
         }
         if let Some(tb) = data.cursor_b_t
             && tb >= x_min
@@ -460,7 +471,12 @@ fn paint_waveform_chart(
                 Bounds::new(point(px(sx), px(plot_y)), size(px(1.5), px(plot_h))),
                 t.warning,
             ));
-            paint_cursor_tag("B", sx + 3.0, plot_y + 3.0, t.warning, t.accent_text, &mono_font, window, cx);
+            let tag_x = if sx + 17.0 <= plot_x + plot_w {
+                sx + 3.0
+            } else {
+                (sx - 17.0).max(plot_x + 2.0)
+            };
+            paint_cursor_tag("B", tag_x, cursor_tag_y, t.warning, t.accent_text, &mono_font, window, cx);
         }
 
         // Paint interactive hover crosshair & sample highlight dots + floating readout HUD
@@ -487,7 +503,6 @@ fn paint_waveform_chart(
                     ));
                 }
             }
-            let has_delta_badge = data.cursor_a_t.is_some() && data.cursor_b_t.is_some();
             paint_hud_box(
                 &hud_lines,
                 hx,
@@ -846,5 +861,13 @@ mod tests {
         assert!(msg.contains("125.0ms"));
         assert!(msg.contains("8.00Hz"));
         assert!(msg.contains("ΔCH1=+0.5000"));
+    }
+
+    #[test]
+    fn truncate_plot_label_handles_short_long_and_utf8() {
+        assert_eq!(truncate_plot_label("VOLT", 8), "VOLT");
+        assert_eq!(truncate_plot_label("12345678", 8), "12345678");
+        assert_eq!(truncate_plot_label("LONG_CHANNEL_NAME", 8), "LONG_CH~");
+        assert_eq!(truncate_plot_label("温度センサ出力チャンネル", 8), "温度センサ出力~");
     }
 }

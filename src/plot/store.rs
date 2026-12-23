@@ -139,10 +139,6 @@ impl PlotStore {
         start.elapsed().as_secs_f64()
     }
 
-    pub fn push_pairs(&mut self, pairs: &[(String, f64)]) -> bool {
-        self.push_pairs_with_log_seq(pairs, None)
-    }
-
     pub fn push_pairs_with_log_seq(
         &mut self,
         pairs: &[(String, f64)],
@@ -153,10 +149,6 @@ impl PlotStore {
         }
         let t = self.elapsed_since_start();
         self.push_pairs_at_with_log_seq(t, pairs, log_seq)
-    }
-
-    pub fn push_pairs_at(&mut self, elapsed_sec: f64, pairs: &[(String, f64)]) -> bool {
-        self.push_pairs_at_with_log_seq(elapsed_sec, pairs, None)
     }
 
     pub fn push_pairs_at_with_log_seq(
@@ -224,11 +216,6 @@ impl PlotStore {
         best.map(|(_, seq)| seq)
     }
 
-    /// Returns `(x_min, x_max, y_min, y_max)` across all currently visible channels.
-    pub fn visible_bounds(&self) -> Option<(f64, f64, f64, f64)> {
-        self.visible_bounds_in_window(None)
-    }
-
     /// Returns `(x_min, x_max, y_min, y_max)` restricted to the trailing `window_sec` seconds.
     pub fn visible_bounds_in_window(&self, window_sec: Option<f64>) -> Option<(f64, f64, f64, f64)> {
         let mut x_min = f64::INFINITY;
@@ -291,9 +278,9 @@ mod tests {
     #[test]
     fn ring_buffer_evicts_and_tracks_extrema_accurately() {
         let mut store = PlotStore::new(3, 16);
-        store.push_pairs_at(0.0, &[("V".into(), 100.0)]);
-        store.push_pairs_at(1.0, &[("V".into(), 3.0)]);
-        store.push_pairs_at(2.0, &[("V".into(), 5.0)]);
+        store.push_pairs_at_with_log_seq(0.0, &[("V".into(), 100.0)], None);
+        store.push_pairs_at_with_log_seq(1.0, &[("V".into(), 3.0)], None);
+        store.push_pairs_at_with_log_seq(2.0, &[("V".into(), 5.0)], None);
         let ch = &store.channels()[0];
         assert_eq!(ch.samples.len(), 3);
         assert_eq!(ch.min, 3.0);
@@ -301,7 +288,7 @@ mod tests {
         assert_eq!(ch.latest, 5.0);
 
         // Evicts 100.0 -> max must drop to 5.0.
-        store.push_pairs_at(3.0, &[("V".into(), 4.0)]);
+        store.push_pairs_at_with_log_seq(3.0, &[("V".into(), 4.0)], None);
         let ch = &store.channels()[0];
         assert_eq!(ch.samples.len(), 3);
         assert_eq!(ch.min, 3.0);
@@ -312,28 +299,29 @@ mod tests {
     #[test]
     fn enforces_max_channel_cap_pause_clear_and_visibility() {
         let mut store = PlotStore::new(10, 2);
-        store.push_pairs_at(
+        store.push_pairs_at_with_log_seq(
             0.0,
             &[("A".into(), 1.0), ("B".into(), 2.0), ("C".into(), 3.0)],
+            None,
         );
         assert_eq!(store.channels().len(), 2);
         assert_eq!(store.channel_names(), vec!["A", "B"]);
 
         // Pause skips new samples.
         assert!(store.toggle_paused());
-        assert!(!store.push_pairs_at(1.0, &[("A".into(), 9.0)]));
+        assert!(!store.push_pairs_at_with_log_seq(1.0, &[("A".into(), 9.0)], None));
         assert_eq!(store.channels()[0].latest, 1.0);
         assert!(!store.toggle_paused());
 
         // Visibility toggle excludes channel from visible_bounds.
         store.toggle_channel(1); // hide B (value 2.0)
-        let (_, _, y_min, y_max) = store.visible_bounds().unwrap();
+        let (_, _, y_min, y_max) = store.visible_bounds_in_window(None).unwrap();
         assert_eq!(y_min, 1.0);
         assert_eq!(y_max, 1.0);
 
         store.clear();
         assert!(store.channels().is_empty());
-        assert_eq!(store.visible_bounds(), None);
+        assert_eq!(store.visible_bounds_in_window(None), None);
     }
 
     #[test]
