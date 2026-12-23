@@ -38,19 +38,28 @@ Manage serial devices (COM ports), TCP sockets, and SCPI / VISA instruments (suc
 - **Safe startup without a VISA driver**: Launches cleanly without crashing even on PCs with no VISA driver installed. Switch to the built-in **Mock VISA simulator (`Mock Sim`)** to test `*IDN?` / `*RST` / `*OPC?` / `SYST:ERR?` / `MEAS:VOLT:DC?` / `MEAS:CURR:DC?` as well as timeout and error responses.
 - **Safe instrument session control**: Skips auto-read immediately after connecting; supports toggling auto-read after queries (`?`), manual `Read`, model identification via `*IDN? Check`, and adjustable timeout (`500`–`10000 ms`).
 
-### 4. Top-Composer UI & Log Viewer
-- **Top-mounted composer layout**: Groups the command input, `TXT/HEX` toggle, `Send` / `Read`, SCPI quick presets (`*IDN?`, `*RST`, `SYST:ERR?`, `*CLS`, `MEAS:VOLT:DC?`), control code insert buttons (`[STX]`, `[ETX]`, `[CR]`, `[LF]`, `[0xFF]`), and TX delimiter at the top to minimize mouse travel from connection settings and mode switches. Incoming and outgoing logs stream directly below.
-- **Keyboard workflow**: Press `Enter` to send immediately, `↑` / `↓` to recall command history (up to 100 entries), and `Esc` to clear the search box.
+### 4. Workbench UI, Log Inspector & Keyboard Shortcuts (v0.3.0)
+- **Connection Profiles**: Save named profiles combining Serial / TCP / VISA connection parameters, protocol options, and custom presets, and switch between setups in one click from the top header.
+- **Custom Command Presets & `;;` Multi-Command Sequences**: Add, edit, or delete presets right from the `Macros:` bar. Supports multi-step sequences separated by `;;` with inline delays such as `*CLS ;; WAIT 150 ;; MEAS:VOLT:DC?`.
+- **Log Inspector & `Δt` Timestamps**: Click any log row to open the bottom inspector panel showing the full payload and byte count, with one-click `Copy Payload`, `Copy Line`, and `To Composer`. Toggle `Δt` to view inter-frame elapsed timestamps.
+- **Keyboard Shortcuts**:
+  - `Enter` (send), `↑` / `↓` (command history up to 100 entries), `F5` (Connect / Disconnect), `Space` (Pause / Resume Plot)
+  - `Ctrl+1` / `Ctrl+2` / `Ctrl+3` (`Log` / `Plot` / `Split`), `Ctrl+B` (toggle sidebar), `Ctrl+F` (focus search), `Ctrl+L` (clear logs), `Ctrl+S` (save logs), `Esc` (dismiss overlays, inspector, or cursors)
 - **Protocol & Display Options**:
   - Character encoding: `UTF-8` / `ASCII` / `Shift-JIS`
   - Display / send mode: `Text` / `Hex` (supports mixed control-code tokens such as `[STX]` and `[0xFF]`)
   - RX delimiter: `None` / `Auto` / `CR` / `LF` / `CRLF` (handles split-packet reassembly, timeout flush, and delimiter tags like `[CRLF]`)
   - TX delimiter: `None` / `CR` / `LF` / `CRLF`
 - **High-speed Log Viewer**: Virtual scrolling (`uniform_list`) + O(1) ring buffer (up to 2,000 lines / 16 MiB cap), `RX` / `TX` / `SYS` / `ERR` filters, incremental search, auto-scroll, asynchronous file save (`Save`), and TX/RX byte counters (click to reset).
-- **Themes & Persistent Settings**: One-click Dark / Light theme toggle. Connection settings and window position/size are automatically saved to `%APPDATA%\WireBench\settings.json`.
+- **Themes & Persistent Settings**: One-click Dark / Light theme toggle. Connection settings, profiles, custom presets, layout preferences, and window bounds are automatically saved to `%APPDATA%\WireBench\settings.json`.
 
-### 5. Real-Time Waveform Plotter, Streaming CSV Logger & Auto-Query Polling (v0.2.0)
-- **Opt-in Waveform Plotter (`Log` | `Plot` | `Split`)**: Switch views from the log toolbar to plot incoming numeric data in real time (zero parsing/rendering overhead when in default `Log` mode with CSV recording off). Features an O(1) ring buffer (up to 16 channels × 2,000 points), auto Y-axis scaling with clean grid ticks, interactive channel legend (`latest / min / max`, click to toggle visibility), and `Pause` / `Clear`.
+### 5. Oscilloscope-Grade Waveform Plotter, Streaming CSV Logger & Auto-Query Polling (v0.2.0–v0.3.0)
+- **Opt-in Waveform Plotter (`Log` | `Plot` | `Split`)**: Switch views from the header or `Ctrl+1/2/3` to plot incoming numeric data in real time (zero parsing/rendering overhead when in default `Log` mode with CSV recording off). Features an O(1) ring buffer (up to 16 channels × 2,000 points), interactive channel legend (`latest / min / max`, click to toggle visibility), and `Pause` / `Clear`.
+- **Oscilloscope-Grade Analysis (v0.3.0)**:
+  - **Scale Modes (`Auto` / `Norm` / `Stack`)**: Switch between shared Y-axis (`Auto`), per-channel normalized (`Norm`), and independent stacked lanes (**Stacked** mode).
+  - **Time Windows (`All` / `10s` / `30s` / `60s`)**: Focus on recent samples with a single click.
+  - **Cursor A/B Delta Measurements & Log Sync**: Click the plot to place **Cursor A** (automatically jumping to and inspecting the nearest log row) and `Shift+Click` to place **Cursor B**, displaying an overlay badge with `Δt`, equivalent frequency (`Hz`), and per-channel `ΔY`.
+  - **Hover Inspection**: Move across the canvas for live crosshair tracking and instant value readouts.
 - **Multi-Format Numeric Parser**: Automatically parses Arduino plotter format (`temp:25.4, v:3.31` / `key=value`), flat JSON lines (`{"temp": 25.4, "v": 3.31}`), plain numeric CSV, and VISA scientific notation (`+3.3012E+00` -> `CH1`, `CH2`, ...), safely ignoring non-numeric lines, `NaN`, and `Inf`.
 - **Streaming CSV Logger (`REC CSV`)**: Writes ISO-8601 timestamps, elapsed seconds, and ordered/dynamic channel columns via `BufWriter`, with guaranteed flush and clean close on Stop, Disconnect, or app exit.
 - **Auto-Query Polling**: Periodically sends the current composer command (e.g. `MEAS:VOLT:DC?`) at `200ms` / `500ms` / `1s` / `2s` while connected without overlapping in-flight VISA queries, automatically stopping on disconnect or error.
