@@ -3,7 +3,9 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::plot::{DEFAULT_POLL_INTERVAL_MS, POLL_INTERVAL_OPTIONS_MS};
+use crate::plot::{
+    DEFAULT_POLL_INTERVAL_MS, POLL_INTERVAL_OPTIONS_MS, PlotScaleMode, PlotTimeWindow,
+};
 use crate::protocol::{ReceiveDelimiterMode, TextEncoding, TxDelimiter, ViewMode};
 use crate::transport::CommMode;
 use crate::transport::serial::{
@@ -15,6 +17,126 @@ pub const MIN_WINDOW_WIDTH: f32 = 960.0;
 pub const MIN_WINDOW_HEIGHT: f32 = 560.0;
 pub const DEFAULT_WINDOW_WIDTH: f32 = 1240.0;
 pub const DEFAULT_WINDOW_HEIGHT: f32 = 660.0;
+pub const DEFAULT_SPLIT_RATIO: f32 = 0.5;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandPreset {
+    pub label: String,
+    pub command: String,
+}
+
+pub fn default_presets_for_mode(mode: CommMode) -> Vec<CommandPreset> {
+    match mode {
+        CommMode::Visa => vec![
+            CommandPreset { label: "*IDN?".into(), command: "*IDN?".into() },
+            CommandPreset { label: "*RST".into(), command: "*RST".into() },
+            CommandPreset { label: "SYST:ERR?".into(), command: "SYST:ERR?".into() },
+            CommandPreset { label: "*CLS".into(), command: "*CLS".into() },
+            CommandPreset { label: "MEAS:VOLT?".into(), command: "MEAS:VOLT:DC?".into() },
+            CommandPreset {
+                label: "Init+Read".into(),
+                command: "*CLS ;; WAIT 150 ;; MEAS:VOLT:DC?".into(),
+            },
+        ],
+        CommMode::Serial | CommMode::Tcp => vec![
+            CommandPreset { label: "*IDN?".into(), command: "*IDN?".into() },
+            CommandPreset { label: "AT".into(), command: "AT".into() },
+            CommandPreset { label: "STATUS".into(), command: "STATUS".into() },
+            CommandPreset { label: "RESET".into(), command: "RESET".into() },
+            CommandPreset { label: "HELP".into(), command: "HELP".into() },
+        ],
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ConnectionProfile {
+    pub name: String,
+    pub mode: CommMode,
+    pub serial_port: String,
+    pub serial_baud_rate: u32,
+    pub serial_parity: SerialParity,
+    pub serial_data_bits: u8,
+    pub serial_stop_bits: SerialStopBits,
+    pub serial_flow_control: SerialFlowControl,
+    pub serial_dtr_enable: bool,
+    pub serial_rts_enable: bool,
+    pub tcp_host: String,
+    pub tcp_port: u16,
+    pub visa_resource: String,
+    pub visa_timeout_ms: u32,
+    pub visa_read_after_send: bool,
+    pub visa_use_mock: bool,
+    pub encoding: TextEncoding,
+    pub view_mode: ViewMode,
+    pub rx_delimiter: ReceiveDelimiterMode,
+    pub tx_delimiter: TxDelimiter,
+    pub poll_interval_ms: u64,
+    pub presets: Vec<CommandPreset>,
+}
+
+impl Default for ConnectionProfile {
+    fn default() -> Self {
+        let d = AppSettings::default();
+        Self::from_settings("Default", &d)
+    }
+}
+
+impl ConnectionProfile {
+    pub fn from_settings(name: impl Into<String>, s: &AppSettings) -> Self {
+        Self {
+            name: name.into(),
+            mode: s.mode,
+            serial_port: s.serial_port.clone(),
+            serial_baud_rate: s.serial_baud_rate,
+            serial_parity: s.serial_parity,
+            serial_data_bits: s.serial_data_bits,
+            serial_stop_bits: s.serial_stop_bits,
+            serial_flow_control: s.serial_flow_control,
+            serial_dtr_enable: s.serial_dtr_enable,
+            serial_rts_enable: s.serial_rts_enable,
+            tcp_host: s.tcp_host.clone(),
+            tcp_port: s.tcp_port,
+            visa_resource: s.visa_resource.clone(),
+            visa_timeout_ms: s.visa_timeout_ms,
+            visa_read_after_send: s.visa_read_after_send,
+            visa_use_mock: s.visa_use_mock,
+            encoding: s.encoding,
+            view_mode: s.view_mode,
+            rx_delimiter: s.rx_delimiter,
+            tx_delimiter: s.tx_delimiter,
+            poll_interval_ms: s.poll_interval_ms,
+            presets: s.active_presets().to_vec(),
+        }
+    }
+
+    pub fn apply_to_settings(&self, s: &mut AppSettings) {
+        s.mode = self.mode;
+        s.serial_port = self.serial_port.clone();
+        s.serial_baud_rate = self.serial_baud_rate;
+        s.serial_parity = self.serial_parity;
+        s.serial_data_bits = self.serial_data_bits;
+        s.serial_stop_bits = self.serial_stop_bits;
+        s.serial_flow_control = self.serial_flow_control;
+        s.serial_dtr_enable = self.serial_dtr_enable;
+        s.serial_rts_enable = self.serial_rts_enable;
+        s.tcp_host = self.tcp_host.clone();
+        s.tcp_port = self.tcp_port;
+        s.visa_resource = self.visa_resource.clone();
+        s.visa_timeout_ms = self.visa_timeout_ms;
+        s.visa_read_after_send = self.visa_read_after_send;
+        s.visa_use_mock = self.visa_use_mock;
+        s.encoding = self.encoding;
+        s.view_mode = self.view_mode;
+        s.rx_delimiter = self.rx_delimiter;
+        s.tx_delimiter = self.tx_delimiter;
+        s.poll_interval_ms = self.poll_interval_ms;
+        if !self.presets.is_empty() {
+            s.custom_presets = self.presets.clone();
+        }
+        s.active_profile = Some(self.name.clone());
+    }
+}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 pub struct StoredWindowBounds {
@@ -61,8 +183,30 @@ pub struct AppSettings {
     pub auto_scroll: bool,
     pub poll_interval_ms: u64,
 
+    // Layout & UX Preferences
+    pub sidebar_collapsed: bool,
+    pub show_delta_time: bool,
+    pub plot_scale_mode: PlotScaleMode,
+    pub plot_time_window: PlotTimeWindow,
+    pub split_ratio: f32,
+
+    // Profiles & Custom Presets
+    pub custom_presets: Vec<CommandPreset>,
+    pub profiles: Vec<ConnectionProfile>,
+    pub active_profile: Option<String>,
+
     // Window
     pub window_bounds: Option<StoredWindowBounds>,
+}
+
+impl AppSettings {
+    pub fn active_presets(&self) -> Vec<CommandPreset> {
+        if self.custom_presets.is_empty() {
+            default_presets_for_mode(self.mode)
+        } else {
+            self.custom_presets.clone()
+        }
+    }
 }
 
 impl Default for AppSettings {
@@ -92,6 +236,14 @@ impl Default for AppSettings {
             show_delimiter_tags: true,
             auto_scroll: true,
             poll_interval_ms: DEFAULT_POLL_INTERVAL_MS,
+            sidebar_collapsed: false,
+            show_delta_time: false,
+            plot_scale_mode: PlotScaleMode::Shared,
+            plot_time_window: PlotTimeWindow::All,
+            split_ratio: DEFAULT_SPLIT_RATIO,
+            custom_presets: Vec::new(),
+            profiles: Vec::new(),
+            active_profile: None,
             window_bounds: None,
         }
     }
@@ -124,6 +276,11 @@ pub fn load_settings_from(path: &Path) -> AppSettings {
     }
     if !POLL_INTERVAL_OPTIONS_MS.contains(&settings.poll_interval_ms) {
         settings.poll_interval_ms = DEFAULT_POLL_INTERVAL_MS;
+    }
+    if !settings.split_ratio.is_finite() {
+        settings.split_ratio = DEFAULT_SPLIT_RATIO;
+    } else {
+        settings.split_ratio = settings.split_ratio.clamp(0.2, 0.8);
     }
     settings
 }
@@ -261,5 +418,23 @@ mod tests {
         };
         assert_eq!(resolve_window_bounds(Some(neg), &displays), None);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn connection_profile_roundtrip_and_apply() {
+        let mut s = AppSettings {
+            mode: CommMode::Visa,
+            visa_resource: "TCPIP0::192.168.1.50::inst0::INSTR".into(),
+            serial_baud_rate: 921_600,
+            ..AppSettings::default()
+        };
+        let prof = ConnectionProfile::from_settings("Bench DMM", &s);
+        let mut target = AppSettings::default();
+        prof.apply_to_settings(&mut target);
+        assert_eq!(target.mode, CommMode::Visa);
+        assert_eq!(target.visa_resource, "TCPIP0::192.168.1.50::inst0::INSTR");
+        assert_eq!(target.active_profile.as_deref(), Some("Bench DMM"));
+        s.profiles.push(prof);
+        assert_eq!(s.profiles.len(), 1);
     }
 }

@@ -10,6 +10,7 @@ pub struct ChannelSeries {
     pub color_idx: usize,
     pub visible: bool,
     pub samples: VecDeque<(f64, f64)>,
+    pub log_seqs: VecDeque<Option<u64>>,
     pub latest: f64,
     pub min: f64,
     pub max: f64,
@@ -22,21 +23,25 @@ impl ChannelSeries {
             color_idx,
             visible: true,
             samples: VecDeque::with_capacity(cap.min(256)),
+            log_seqs: VecDeque::with_capacity(cap.min(256)),
             latest: 0.0,
             min: f64::INFINITY,
             max: f64::NEG_INFINITY,
         }
     }
 
-    fn push(&mut self, t: f64, value: f64, cap: usize) {
+    fn push(&mut self, t: f64, value: f64, log_seq: Option<u64>, cap: usize) {
         let mut need_recompute = false;
-        if self.samples.len() >= cap
-            && let Some((_, evicted)) = self.samples.pop_front()
-            && (evicted <= self.min || evicted >= self.max)
-        {
-            need_recompute = true;
+        if self.samples.len() >= cap {
+            self.log_seqs.pop_front();
+            if let Some((_, evicted)) = self.samples.pop_front()
+                && (evicted <= self.min || evicted >= self.max)
+            {
+                need_recompute = true;
+            }
         }
         self.samples.push_back((t, value));
+        self.log_seqs.push_back(log_seq);
         self.latest = value;
 
         if need_recompute {
@@ -135,14 +140,31 @@ impl PlotStore {
     }
 
     pub fn push_pairs(&mut self, pairs: &[(String, f64)]) -> bool {
+        self.push_pairs_with_log_seq(pairs, None)
+    }
+
+    pub fn push_pairs_with_log_seq(
+        &mut self,
+        pairs: &[(String, f64)],
+        log_seq: Option<u64>,
+    ) -> bool {
         if self.paused || pairs.is_empty() {
             return false;
         }
         let t = self.elapsed_since_start();
-        self.push_pairs_at(t, pairs)
+        self.push_pairs_at_with_log_seq(t, pairs, log_seq)
     }
 
     pub fn push_pairs_at(&mut self, elapsed_sec: f64, pairs: &[(String, f64)]) -> bool {
+        self.push_pairs_at_with_log_seq(elapsed_sec, pairs, None)
+    }
+
+    pub fn push_pairs_at_with_log_seq(
+        &mut self,
+        elapsed_sec: f64,
+        pairs: &[(String, f64)],
+        log_seq: Option<u64>,
+    ) -> bool {
         if self.paused || pairs.is_empty() || !elapsed_sec.is_finite() {
             return false;
         }
@@ -152,12 +174,12 @@ impl PlotStore {
                 continue;
             }
             if let Some(ch) = self.channels.iter_mut().find(|c| c.name == *name) {
-                ch.push(elapsed_sec, *val, self.max_points);
+                ch.push(elapsed_sec, *val, log_seq, self.max_points);
                 added = true;
             } else if self.channels.len() < self.max_channels {
                 let color_idx = self.channels.len();
                 let mut ch = ChannelSeries::new(name.clone(), color_idx, self.max_points);
-                ch.push(elapsed_sec, *val, self.max_points);
+                ch.push(elapsed_sec, *val, log_seq, self.max_points);
                 self.channels.push(ch);
                 added = true;
             }
@@ -168,12 +190,49 @@ impl PlotStore {
         added
     }
 
+    /// Finds the log sequence ID of the visible sample nearest in time to `target_t`.
+    pub fn nearest_log_seq(&self, target_t: f64) -> Option<u64> {
+        if !target_t.is_finite() {
+            return None;
+        }
+        let mut best: Option<(f64, u64)> = None;
+        for ch in &self.channels {
+            if !ch.visible || ch.samples.is_empty() {
+                continue;
+            }
+            let len = ch.samples.len();
+            // samples are ordered by ascending timestamp.
+            let mut lo = 0usize;
+            let mut hi = len;
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                if ch.samples[mid].0 < target_t {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            for idx in [lo.saturating_sub(1), lo.min(len - 1)] {
+                if let Some(Some(seq)) = ch.log_seqs.get(idx) {
+                    let dist = (ch.samples[idx].0 - target_t).abs();
+                    if best.is_none_or(|(b_dist, _)| dist < b_dist) {
+                        best = Some((dist, *seq));
+                    }
+                }
+            }
+        }
+        best.map(|(_, seq)| seq)
+    }
+
     /// Returns `(x_min, x_max, y_min, y_max)` across all currently visible channels.
     pub fn visible_bounds(&self) -> Option<(f64, f64, f64, f64)> {
+        self.visible_bounds_in_window(None)
+    }
+
+    /// Returns `(x_min, x_max, y_min, y_max)` restricted to the trailing `window_sec` seconds.
+    pub fn visible_bounds_in_window(&self, window_sec: Option<f64>) -> Option<(f64, f64, f64, f64)> {
         let mut x_min = f64::INFINITY;
         let mut x_max = f64::NEG_INFINITY;
-        let mut y_min = f64::INFINITY;
-        let mut y_max = f64::NEG_INFINITY;
         let mut any = false;
 
         for ch in &self.channels {
@@ -186,14 +245,39 @@ impl PlotStore {
             if let Some(&(last_x, _)) = ch.samples.back() {
                 x_max = x_max.max(last_x);
             }
-            y_min = y_min.min(ch.min);
-            y_max = y_max.max(ch.max);
             any = true;
         }
 
-        if any && x_min.is_finite() && x_max.is_finite() && y_min.is_finite() && y_max.is_finite()
-        {
-            Some((x_min, x_max, y_min, y_max))
+        if !any || !x_min.is_finite() || !x_max.is_finite() {
+            return None;
+        }
+
+        let eff_x_min = match window_sec {
+            Some(win) if win.is_finite() && win > 0.0 => (x_max - win).max(x_min),
+            _ => x_min,
+        };
+
+        let mut y_min = f64::INFINITY;
+        let mut y_max = f64::NEG_INFINITY;
+        for ch in &self.channels {
+            if !ch.visible || ch.samples.is_empty() {
+                continue;
+            }
+            if window_sec.is_none() {
+                y_min = y_min.min(ch.min);
+                y_max = y_max.max(ch.max);
+            } else {
+                for &(tx, vy) in &ch.samples {
+                    if tx >= eff_x_min {
+                        y_min = y_min.min(vy);
+                        y_max = y_max.max(vy);
+                    }
+                }
+            }
+        }
+
+        if y_min.is_finite() && y_max.is_finite() {
+            Some((eff_x_min, x_max, y_min, y_max))
         } else {
             None
         }
@@ -250,5 +334,22 @@ mod tests {
         store.clear();
         assert!(store.channels().is_empty());
         assert_eq!(store.visible_bounds(), None);
+    }
+
+    #[test]
+    fn nearest_log_seq_and_time_window_bounds_work() {
+        let mut store = PlotStore::new(10, 4);
+        store.push_pairs_at_with_log_seq(1.0, &[("V".into(), 1.0)], Some(10));
+        store.push_pairs_at_with_log_seq(5.0, &[("V".into(), 2.0)], Some(20));
+        store.push_pairs_at_with_log_seq(12.0, &[("V".into(), 9.0)], Some(30));
+
+        assert_eq!(store.nearest_log_seq(4.6), Some(20));
+        assert_eq!(store.nearest_log_seq(11.8), Some(30));
+
+        let (xmin, xmax, ymin, ymax) = store.visible_bounds_in_window(Some(10.0)).unwrap();
+        assert!((xmin - 2.0).abs() < 1e-9);
+        assert!((xmax - 12.0).abs() < 1e-9);
+        assert_eq!(ymin, 2.0);
+        assert_eq!(ymax, 9.0);
     }
 }

@@ -38,6 +38,7 @@ fn main() {
 
     application().run(move |cx: &mut App| {
         text_input::register_key_bindings(cx);
+        crate::ui::main_view::register_key_bindings(cx);
 
         let displays: Vec<(f32, f32, f32, f32)> = cx
             .displays()

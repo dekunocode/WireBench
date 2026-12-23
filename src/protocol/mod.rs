@@ -252,6 +252,11 @@ impl LogStore {
     }
 
     pub fn push(&mut self, entry: LogEntry) -> bool {
+        self.push_with_seq(entry).1
+    }
+
+    /// Pushes a log entry and returns `(assigned_seq, matched_current_filters)`.
+    pub fn push_with_seq(&mut self, entry: LogEntry) -> (u64, bool) {
         let incoming_len = entry.message.len();
         while self.entries.len() >= self.max_entries
             || (!self.entries.is_empty() && self.total_bytes.saturating_add(incoming_len) > self.max_bytes)
@@ -272,7 +277,7 @@ impl LogStore {
         if matched {
             self.visible_seqs.push_back(seq);
         }
-        matched
+        (seq, matched)
     }
 
     pub fn set_query(&mut self, query: &str) {
@@ -299,8 +304,28 @@ impl LogStore {
 
     pub fn get_visible(&self, row: usize) -> Option<&LogEntry> {
         let seq = *self.visible_seqs.get(row)?;
+        self.get_by_seq(seq)
+    }
+
+    pub fn get_visible_seq(&self, row: usize) -> Option<u64> {
+        self.visible_seqs.get(row).copied()
+    }
+
+    pub fn get_by_seq(&self, seq: u64) -> Option<&LogEntry> {
         let offset = seq.wrapping_sub(self.base_seq) as usize;
         self.entries.get(offset)
+    }
+
+    pub fn visible_row_for_seq(&self, target_seq: u64) -> Option<usize> {
+        // visible_seqs is strictly ascending; binary search in O(log n).
+        let (a, b) = self.visible_seqs.as_slices();
+        if let Ok(idx) = a.binary_search(&target_seq) {
+            return Some(idx);
+        }
+        if let Ok(idx) = b.binary_search(&target_seq) {
+            return Some(a.len() + idx);
+        }
+        None
     }
 
     pub fn visible_lines_text(&self) -> String {
@@ -334,6 +359,47 @@ impl LogStore {
         contains_ascii_case_insensitive(&entry.message, &self.query_lower)
             || contains_ascii_case_insensitive(entry.category.label(), &self.query_lower)
     }
+}
+
+/// Formats elapsed time between two consecutive log timestamps as a compact delta string.
+pub fn format_delta_ms(prev: DateTime<Local>, cur: DateTime<Local>) -> String {
+    let ms = (cur - prev).num_milliseconds();
+    if ms < 0 {
+        format!("{ms}ms")
+    } else if ms < 1_000 {
+        format!("+{ms}ms")
+    } else if ms < 60_000 {
+        format!("+{:.2}s", ms as f64 / 1_000.0)
+    } else {
+        format!("+{:.1}m", ms as f64 / 60_000.0)
+    }
+}
+
+/// A single step parsed from a preset or multi-command macro string (separated by `;;`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SequenceStep {
+    Send(String),
+    WaitMs(u64),
+}
+
+/// Parses a single command or `;;`-delimited sequence (supporting `WAIT <ms>` steps).
+pub fn parse_command_sequence(raw: &str) -> Vec<SequenceStep> {
+    let mut steps = Vec::new();
+    for part in raw.split(";;") {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let upper = trimmed.to_ascii_uppercase();
+        if let Some(rest) = upper.strip_prefix("WAIT ")
+            && let Ok(ms) = rest.trim().trim_end_matches("MS").trim().parse::<u64>()
+        {
+            steps.push(SequenceStep::WaitMs(ms.clamp(10, 30_000)));
+            continue;
+        }
+        steps.push(SequenceStep::Send(trimmed.to_string()));
+    }
+    steps
 }
 
 #[cfg(test)]
@@ -395,5 +461,26 @@ mod tests {
         store.push(LogEntry::new(LogCategory::Receive, "B".repeat(80)));
         assert_eq!(store.visible_len(), 1);
         assert_eq!(store.get_visible(0).unwrap().message, "B".repeat(80));
+    }
+
+    #[test]
+    fn log_store_seq_lookup_and_sequence_parser_work() {
+        let mut store = LogStore::new(10, 4096);
+        let (s0, _) = store.push_with_seq(LogEntry::new(LogCategory::Transmit, "*IDN?"));
+        let (s1, _) = store.push_with_seq(LogEntry::new(LogCategory::Receive, "3.301"));
+        assert_eq!(store.visible_row_for_seq(s0), Some(0));
+        assert_eq!(store.visible_row_for_seq(s1), Some(1));
+        assert_eq!(store.get_by_seq(s1).unwrap().message, "3.301");
+
+        let steps = parse_command_sequence("*RST ;; WAIT 250 ;; MEAS:VOLT:DC? ;; wait 15ms");
+        assert_eq!(
+            steps,
+            vec![
+                SequenceStep::Send("*RST".into()),
+                SequenceStep::WaitMs(250),
+                SequenceStep::Send("MEAS:VOLT:DC?".into()),
+                SequenceStep::WaitMs(15),
+            ]
+        );
     }
 }

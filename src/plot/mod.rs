@@ -28,6 +28,57 @@ impl DisplayPaneMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum PlotScaleMode {
+    #[default]
+    Shared,
+    Normalized,
+    Stacked,
+}
+
+impl PlotScaleMode {
+    pub const ALL: [Self; 3] = [Self::Shared, Self::Normalized, Self::Stacked];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Shared => "Auto",
+            Self::Normalized => "Norm",
+            Self::Stacked => "Stack",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum PlotTimeWindow {
+    #[default]
+    All,
+    Sec10,
+    Sec30,
+    Sec60,
+}
+
+impl PlotTimeWindow {
+    pub const ALL: [Self; 4] = [Self::All, Self::Sec10, Self::Sec30, Self::Sec60];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Sec10 => "10s",
+            Self::Sec30 => "30s",
+            Self::Sec60 => "60s",
+        }
+    }
+
+    pub fn seconds(self) -> Option<f64> {
+        match self {
+            Self::All => None,
+            Self::Sec10 => Some(10.0),
+            Self::Sec30 => Some(30.0),
+            Self::Sec60 => Some(60.0),
+        }
+    }
+}
+
 pub const POLL_INTERVAL_OPTIONS_MS: [u64; 4] = [200, 500, 1000, 2000];
 pub const DEFAULT_POLL_INTERVAL_MS: u64 = 500;
 
