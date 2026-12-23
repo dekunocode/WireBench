@@ -303,7 +303,7 @@ fn paint_waveform_chart(
                 }
                 let mid_y = lane_top + lane_h * 0.5;
                 paint_y_label(
-                    trace.name.clone(),
+                    truncate_plot_label(&trace.name, 8),
                     f32::from(bounds.origin.x),
                     f32::from(bounds.origin.y),
                     plot_x,
@@ -487,6 +487,7 @@ fn paint_waveform_chart(
                     ));
                 }
             }
+            let has_delta_badge = data.cursor_a_t.is_some() && data.cursor_b_t.is_some();
             paint_hud_box(
                 &hud_lines,
                 hx,
@@ -494,6 +495,7 @@ fn paint_waveform_chart(
                 plot_y,
                 plot_w,
                 plot_h,
+                has_delta_badge,
                 &mono_font,
                 t,
                 window,
@@ -587,6 +589,18 @@ fn paint_cursor_tag(
     );
 }
 
+fn truncate_plot_label(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let taken: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() && max_chars > 1 {
+        let mut out: String = taken.chars().take(max_chars - 1).collect();
+        out.push('~');
+        out
+    } else {
+        taken
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_hud_box(
     lines: &[(String, Hsla)],
@@ -595,6 +609,7 @@ fn paint_hud_box(
     plot_y: f32,
     plot_w: f32,
     plot_h: f32,
+    below_delta_badge: bool,
     font: &gpui::Font,
     t: Theme,
     window: &mut Window,
@@ -632,7 +647,8 @@ fn paint_hud_box(
     } else {
         (anchor_x - 12.0 - box_w).max(plot_x + 4.0)
     };
-    let by = (plot_y + 8.0).min((plot_y + plot_h - box_h - 4.0).max(plot_y + 4.0));
+    let top_offset = if below_delta_badge { 30.0 } else { 8.0 };
+    let by = (plot_y + top_offset).min((plot_y + plot_h - box_h - 4.0).max(plot_y + 4.0));
     let hud_bounds = Bounds::new(point(px(bx), px(by)), size(px(box_w), px(box_h)));
 
     window.paint_quad(fill(hud_bounds, t.card_bg));

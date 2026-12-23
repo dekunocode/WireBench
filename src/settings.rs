@@ -132,7 +132,9 @@ impl ConnectionProfile {
         s.tx_delimiter = self.tx_delimiter;
         s.poll_interval_ms = self.poll_interval_ms;
         if !self.presets.is_empty() {
-            s.custom_presets = self.presets.clone();
+            s.custom_presets = Some(self.presets.clone());
+        } else {
+            s.custom_presets = None;
         }
         s.active_profile = Some(self.name.clone());
     }
@@ -191,7 +193,7 @@ pub struct AppSettings {
     pub split_ratio: f32,
 
     // Profiles & Custom Presets
-    pub custom_presets: Vec<CommandPreset>,
+    pub custom_presets: Option<Vec<CommandPreset>>,
     pub profiles: Vec<ConnectionProfile>,
     pub active_profile: Option<String>,
 
@@ -201,10 +203,9 @@ pub struct AppSettings {
 
 impl AppSettings {
     pub fn active_presets(&self) -> Vec<CommandPreset> {
-        if self.custom_presets.is_empty() {
-            default_presets_for_mode(self.mode)
-        } else {
-            self.custom_presets.clone()
+        match &self.custom_presets {
+            Some(list) => list.clone(),
+            None => default_presets_for_mode(self.mode),
         }
     }
 }
@@ -241,7 +242,7 @@ impl Default for AppSettings {
             plot_scale_mode: PlotScaleMode::Shared,
             plot_time_window: PlotTimeWindow::All,
             split_ratio: DEFAULT_SPLIT_RATIO,
-            custom_presets: Vec::new(),
+            custom_presets: None,
             profiles: Vec::new(),
             active_profile: None,
             window_bounds: None,
@@ -281,6 +282,24 @@ pub fn load_settings_from(path: &Path) -> AppSettings {
         settings.split_ratio = DEFAULT_SPLIT_RATIO;
     } else {
         settings.split_ratio = settings.split_ratio.clamp(0.2, 0.8);
+    }
+    settings.profiles.retain(|p| !p.name.trim().is_empty());
+    for p in &mut settings.profiles {
+        if p.serial_baud_rate == 0 {
+            p.serial_baud_rate = defaults.serial_baud_rate;
+        }
+        if !DATA_BITS_OPTIONS.contains(&p.serial_data_bits) {
+            p.serial_data_bits = defaults.serial_data_bits;
+        }
+        if p.tcp_port == 0 {
+            p.tcp_port = defaults.tcp_port;
+        }
+        if p.visa_timeout_ms == 0 {
+            p.visa_timeout_ms = defaults.visa_timeout_ms;
+        }
+        if !POLL_INTERVAL_OPTIONS_MS.contains(&p.poll_interval_ms) {
+            p.poll_interval_ms = DEFAULT_POLL_INTERVAL_MS;
+        }
     }
     settings
 }

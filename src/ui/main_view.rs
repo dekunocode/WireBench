@@ -320,6 +320,39 @@ impl MainView {
                 }
             },
         ));
+        subscriptions.push(cx.subscribe(
+            &profile_name_input,
+            |this, _, ev: &TextInputEvent, cx| match ev {
+                TextInputEvent::Submit => this.save_current_as_profile(cx),
+                TextInputEvent::Escape => {
+                    this.active_dropdown = None;
+                    cx.notify();
+                }
+                _ => {}
+            },
+        ));
+        subscriptions.push(cx.subscribe(
+            &preset_label_input,
+            |this, _, ev: &TextInputEvent, cx| match ev {
+                TextInputEvent::Submit => this.add_custom_preset(cx),
+                TextInputEvent::Escape => {
+                    this.active_dropdown = None;
+                    cx.notify();
+                }
+                _ => {}
+            },
+        ));
+        subscriptions.push(cx.subscribe(
+            &preset_cmd_input,
+            |this, _, ev: &TextInputEvent, cx| match ev {
+                TextInputEvent::Submit => this.add_custom_preset(cx),
+                TextInputEvent::Escape => {
+                    this.active_dropdown = None;
+                    cx.notify();
+                }
+                _ => {}
+            },
+        ));
 
         let visa_backend: Arc<dyn VisaBackend> = Arc::from(create_visa_backend(
             settings.visa_use_mock,
@@ -728,6 +761,11 @@ impl MainView {
             );
             return;
         }
+        let prev_visa_mock = self.settings.visa_use_mock;
+        let prev_view_mode = self.settings.view_mode;
+        self.flush_generation = self.flush_generation.wrapping_add(1);
+        self.flush_task = None;
+        self.frame_assembler.clear();
         profile.apply_to_settings(&mut self.settings);
         let tcp_host = self.settings.tcp_host.clone();
         let tcp_port = self.settings.tcp_port.to_string();
@@ -735,6 +773,23 @@ impl MainView {
         self.tcp_host_input.update(cx, |i, cx| i.set_text(tcp_host, cx));
         self.tcp_port_input.update(cx, |i, cx| i.set_text(tcp_port, cx));
         self.visa_resource_input.update(cx, |i, cx| i.set_text(visa_res, cx));
+        if self.settings.view_mode != prev_view_mode {
+            let placeholder = if self.settings.view_mode == ViewMode::Hex {
+                "Hex bytes e.g. 02 41 03 0xFF (Enter to send)"
+            } else {
+                "Command or [STX]DATA[ETX] (Enter to send, Up/Down for history)"
+            };
+            self.composer_input
+                .update(cx, |i, cx| i.set_placeholder(placeholder, cx));
+        }
+        if self.settings.visa_use_mock != prev_visa_mock {
+            self.reload_visa_backend(cx);
+        } else if self.settings.mode == CommMode::Visa && self.visa_resources.is_empty() {
+            self.refresh_visa_resources(cx);
+        }
+        if self.settings.mode == CommMode::Serial && self.serial_ports.is_empty() {
+            self.refresh_serial_ports(cx);
+        }
         save_settings(&self.settings);
         self.active_dropdown = None;
         self.append_log(
@@ -781,10 +836,11 @@ impl MainView {
         } else {
             raw_label
         };
-        if self.settings.custom_presets.is_empty() {
-            self.settings.custom_presets = self.settings.active_presets();
-        }
-        self.settings.custom_presets.push(CommandPreset { label, command: cmd });
+        let list = self
+            .settings
+            .custom_presets
+            .get_or_insert_with(|| self.settings.active_presets());
+        list.push(CommandPreset { label, command: cmd });
         self.preset_label_input.update(cx, |i, cx| i.clear(cx));
         self.preset_cmd_input.update(cx, |i, cx| i.clear(cx));
         save_settings(&self.settings);
@@ -792,18 +848,19 @@ impl MainView {
     }
 
     fn delete_custom_preset(&mut self, idx: usize, cx: &mut Context<Self>) {
-        if self.settings.custom_presets.is_empty() {
-            self.settings.custom_presets = self.settings.active_presets();
-        }
-        if idx < self.settings.custom_presets.len() {
-            self.settings.custom_presets.remove(idx);
+        let list = self
+            .settings
+            .custom_presets
+            .get_or_insert_with(|| self.settings.active_presets());
+        if idx < list.len() {
+            list.remove(idx);
             save_settings(&self.settings);
             cx.notify();
         }
     }
 
     fn reset_presets_to_default(&mut self, cx: &mut Context<Self>) {
-        self.settings.custom_presets.clear();
+        self.settings.custom_presets = None;
         save_settings(&self.settings);
         cx.notify();
     }
@@ -1583,6 +1640,15 @@ impl MainView {
         if raw.is_empty() && self.settings.tx_delimiter == TxDelimiter::None {
             return;
         }
+        if self.settings.view_mode != ViewMode::Hex && raw.contains(";;") {
+            if self.is_connected() {
+                self.send_preset(&raw, cx);
+                self.composer_input.update(cx, |inp, cx| inp.clear(cx));
+            } else {
+                self.append_log(LogCategory::Error, "Not connected.", cx);
+            }
+            return;
+        }
         if self.send_payload_string(&raw, false, false, cx) {
             self.push_history(&raw);
             self.composer_input.update(cx, |inp, cx| inp.clear(cx));
@@ -1609,6 +1675,7 @@ impl MainView {
         }
         self.push_history(preset);
         let conn_gen = self.connection_gen;
+        let max_wait_ticks = (self.settings.visa_timeout_ms / 25).clamp(20, 480);
         self.sequence_task = Some(cx.spawn(async move |this, cx| {
             for step in steps {
                 match step {
@@ -1618,6 +1685,24 @@ impl MainView {
                             .await;
                     }
                     SequenceStep::Send(cmd) => {
+                        // Wait for any in-flight VISA I/O to finish before sending the next step.
+                        for _ in 0..max_wait_ticks {
+                            let state = this.update(cx, |view, _| -> (bool, bool) {
+                                let alive = view.connection_gen == conn_gen && view.is_connected();
+                                let busy = matches!(view.connection, ActiveConnection::Visa { .. })
+                                    && view.visa_busy;
+                                (alive, busy)
+                            });
+                            match state {
+                                Ok((true, true)) => {
+                                    cx.background_executor()
+                                        .timer(Duration::from_millis(25))
+                                        .await;
+                                }
+                                Ok((true, false)) => break,
+                                _ => return,
+                            }
+                        }
                         let ok = this.update(cx, |view, cx| -> bool {
                             if view.connection_gen != conn_gen || !view.is_connected() {
                                 return false;
@@ -4349,6 +4434,15 @@ impl Render for MainView {
             .on_action(cx.listener(Self::on_toggle_plot_pause))
             .on_action(cx.listener(Self::on_dismiss_overlay))
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                if this.plot_hover_t.is_some()
+                    && this
+                        .plot_canvas_bounds
+                        .get()
+                        .is_none_or(|pb| !pb.contains(&event.position))
+                {
+                    this.plot_hover_t = None;
+                    cx.notify();
+                }
                 if !this.split_dragging {
                     return;
                 }

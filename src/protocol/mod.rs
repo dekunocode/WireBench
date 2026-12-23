@@ -312,7 +312,7 @@ impl LogStore {
     }
 
     pub fn get_by_seq(&self, seq: u64) -> Option<&LogEntry> {
-        let offset = seq.wrapping_sub(self.base_seq) as usize;
+        let offset = seq.checked_sub(self.base_seq)? as usize;
         self.entries.get(offset)
     }
 
@@ -338,6 +338,9 @@ impl LogStore {
     }
 
     pub fn clear(&mut self) {
+        // Advance base_seq monotonically so stale sequence IDs from before clear()
+        // (e.g. stored in PlotStore) can never collide with newly pushed log entries.
+        self.base_seq = self.base_seq.saturating_add(self.entries.len() as u64);
         self.entries.clear();
         self.visible_seqs.clear();
         self.total_bytes = 0;
@@ -471,6 +474,14 @@ mod tests {
         assert_eq!(store.visible_row_for_seq(s0), Some(0));
         assert_eq!(store.visible_row_for_seq(s1), Some(1));
         assert_eq!(store.get_by_seq(s1).unwrap().message, "3.301");
+
+        // Regression test: seqs from before clear() must never resolve to newly pushed entries.
+        store.clear();
+        let (s2, _) = store.push_with_seq(LogEntry::new(LogCategory::Receive, "NEW"));
+        assert!(s2 > s1);
+        assert!(store.get_by_seq(s0).is_none());
+        assert!(store.get_by_seq(s1).is_none());
+        assert_eq!(store.get_by_seq(s2).unwrap().message, "NEW");
 
         let steps = parse_command_sequence("*RST ;; WAIT 250 ;; MEAS:VOLT:DC? ;; wait 15ms");
         assert_eq!(
