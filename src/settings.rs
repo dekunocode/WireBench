@@ -199,6 +199,10 @@ pub struct AppSettings {
 
     // Window
     pub window_bounds: Option<StoredWindowBounds>,
+
+    // Updates
+    pub auto_check_updates: bool,
+    pub last_update_check_epoch: u64,
 }
 
 impl AppSettings {
@@ -246,6 +250,8 @@ impl Default for AppSettings {
             profiles: Vec::new(),
             active_profile: None,
             window_bounds: None,
+            auto_check_updates: true,
+            last_update_check_epoch: 0,
         }
     }
 }
@@ -375,12 +381,23 @@ mod tests {
             visa_dll_path: r"C:\custom\visa64.dll".into(),
             theme: ThemeMode::Light,
             encoding: TextEncoding::ShiftJis,
+            auto_check_updates: false,
+            last_update_check_epoch: 1_750_000_000,
             ..AppSettings::default()
         };
         save_settings_to(&path, &s).unwrap();
 
         let loaded = load_settings_from(&path);
         assert_eq!(loaded, s);
+
+        // Backward compatibility: legacy JSON without update fields uses defaults.
+        let legacy_json = r#"{"tcp_host":"10.0.0.5","theme":"light"}"#;
+        fs::write(&path, legacy_json).unwrap();
+        let legacy = load_settings_from(&path);
+        assert_eq!(legacy.tcp_host, "10.0.0.5");
+        assert_eq!(legacy.theme, ThemeMode::Light);
+        assert!(legacy.auto_check_updates);
+        assert_eq!(legacy.last_update_check_epoch, 0);
         let _ = fs::remove_dir_all(&dir);
     }
 

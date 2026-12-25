@@ -5,6 +5,7 @@ mod protocol;
 mod settings;
 mod transport;
 mod ui;
+mod updater;
 mod win32;
 
 use gpui::{
@@ -19,7 +20,7 @@ use crate::settings::{
 use crate::ui::main_view::MainView;
 use crate::ui::text_input;
 
-fn capture_window_bounds(window: &Window) -> StoredWindowBounds {
+pub(crate) fn capture_window_bounds(window: &Window) -> StoredWindowBounds {
     let (b, maximized) = match window.window_bounds() {
         WindowBounds::Maximized(b) => (b, true),
         WindowBounds::Windowed(b) | WindowBounds::Fullscreen(b) => (b, false),
@@ -34,6 +35,7 @@ fn capture_window_bounds(window: &Window) -> StoredWindowBounds {
 }
 
 fn main() {
+    updater::cleanup_old_binary();
     let initial_settings = load_settings();
 
     application().run(move |cx: &mut App| {
