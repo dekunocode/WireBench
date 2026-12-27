@@ -6,11 +6,13 @@ use std::time::Duration;
 
 use async_channel::Receiver;
 use gpui::{
-    App, Bounds, ClipboardItem, Context, CursorStyle, Entity, FocusHandle, Focusable, FontWeight,
+    App, Bounds, ClipboardItem, Context, Entity, FocusHandle, Focusable, FontWeight,
     Hsla, KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
     ScrollStrategy, SharedString, Subscription, Task, UniformListScrollHandle, Window, actions,
     canvas, div, prelude::*, px, relative, uniform_list,
 };
+#[cfg(not(feature = "offline"))]
+use gpui::CursorStyle;
 
 use crate::demo::DemoStreamGenerator;
 use crate::i18n::{Language, tr};
@@ -53,7 +55,10 @@ use crate::ui::command_palette::{
 use crate::ui::plot_view::{PlotCanvasData, render_plot_canvas, screen_x_to_time};
 use crate::ui::text_input::{TextInput, TextInputEvent};
 use crate::ui::theme::Theme;
+#[cfg(not(feature = "offline"))]
 use crate::updater::{self, CURRENT_VERSION, CheckOutcome, UpdateInfo, UpdateProgress};
+#[cfg(feature = "offline")]
+const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 use crate::win32::{HwndHandle, extract_hwnd};
 
 const MAX_HISTORY_ENTRIES: usize = 100;
@@ -134,6 +139,7 @@ enum PaletteAction {
     ToggleLanguage,
     ToggleSendTo,
     OpenSettings,
+    #[cfg(not(feature = "offline"))]
     CheckUpdates,
 }
 
@@ -151,6 +157,7 @@ struct ToastMessage {
     text: String,
 }
 
+#[cfg(not(feature = "offline"))]
 #[derive(Debug, Clone)]
 enum UpdateUiState {
     Idle,
@@ -274,9 +281,13 @@ pub struct MainView {
     is_dialog_open: bool,
 
     // Self-updater
+    #[cfg(not(feature = "offline"))]
     update_available: Option<UpdateInfo>,
+    #[cfg(not(feature = "offline"))]
     update_modal_open: bool,
+    #[cfg(not(feature = "offline"))]
     update_busy: bool,
+    #[cfg(not(feature = "offline"))]
     update_state: UpdateUiState,
 }
 
@@ -720,9 +731,13 @@ impl MainView {
             _toast_task: None,
             active_dropdown: None,
             is_dialog_open: false,
+            #[cfg(not(feature = "offline"))]
             update_available: None,
+            #[cfg(not(feature = "offline"))]
             update_modal_open: false,
+            #[cfg(not(feature = "offline"))]
             update_busy: false,
+            #[cfg(not(feature = "offline"))]
             update_state: UpdateUiState::Idle,
         };
 
@@ -735,6 +750,7 @@ impl MainView {
         if view.settings.mode == CommMode::Visa {
             view.refresh_visa_resources(cx);
         }
+        #[cfg(not(feature = "offline"))]
         if updater::should_auto_check(
             view.settings.auto_check_updates,
             view.settings.last_update_check_epoch,
@@ -839,14 +855,21 @@ impl MainView {
     }
 
     fn toggle_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_dialog_open || self.is_update_in_progress() {
+        if self.is_dialog_open {
+            return;
+        }
+        #[cfg(not(feature = "offline"))]
+        if self.is_update_in_progress() {
             return;
         }
         if self.palette.open {
             self.close_command_palette(window, cx);
         } else {
             self.active_dropdown = None;
-            self.update_modal_open = false;
+            #[cfg(not(feature = "offline"))]
+            {
+                self.update_modal_open = false;
+            }
             self.sendto_registered = sendto::is_registered();
             self.palette.open(window, cx);
             cx.notify();
@@ -863,7 +886,8 @@ impl MainView {
         let demo_active = matches!(self.connection, ActiveConnection::Demo);
         let trig_on = self.settings.trigger.enabled;
         let sendto_reg = self.sendto_registered;
-        vec![
+        #[cfg_attr(feature = "offline", allow(unused_mut))]
+        let mut items = vec![
             PaletteItem {
                 action: PaletteAction::ToggleDemoStream,
                 title: tr(
@@ -1026,15 +1050,17 @@ impl MainView {
                 keywords: "settings preferences sendto 設定".into(),
                 enabled: true,
             },
-            PaletteItem {
-                action: PaletteAction::CheckUpdates,
-                title: tr(lang, "palette.cmd.updates").into(),
-                subtitle: Some(format!("v{CURRENT_VERSION}")),
-                shortcut: None,
-                keywords: "update version release check 更新 アップデート".into(),
-                enabled: !self.is_dialog_open,
-            },
-        ]
+        ];
+        #[cfg(not(feature = "offline"))]
+        items.push(PaletteItem {
+            action: PaletteAction::CheckUpdates,
+            title: tr(lang, "palette.cmd.updates").into(),
+            subtitle: Some(format!("v{CURRENT_VERSION}")),
+            shortcut: None,
+            keywords: "update version release check 更新 アップデート".into(),
+            enabled: !self.is_dialog_open,
+        });
+        items
     }
 
     fn filtered_palette_len(&self, cx: &App) -> usize {
@@ -1096,6 +1122,7 @@ impl MainView {
                 self.active_dropdown = Some(ActiveDropdown::Settings);
                 cx.notify();
             }
+            #[cfg(not(feature = "offline"))]
             PaletteAction::CheckUpdates => {
                 let should_check = self.update_available.is_none();
                 self.open_update_modal(should_check, window, cx);
@@ -1586,6 +1613,7 @@ impl MainView {
         }
     }
 
+    #[cfg(not(feature = "offline"))]
     fn is_update_in_progress(&self) -> bool {
         matches!(
             self.update_state,
@@ -1595,6 +1623,7 @@ impl MainView {
         )
     }
 
+    #[cfg(not(feature = "offline"))]
     fn open_update_modal(
         &mut self,
         trigger_check: bool,
@@ -1619,6 +1648,7 @@ impl MainView {
         cx.notify();
     }
 
+    #[cfg(not(feature = "offline"))]
     fn close_update_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_update_in_progress() {
             return;
@@ -1628,18 +1658,21 @@ impl MainView {
         cx.notify();
     }
 
+    #[cfg(not(feature = "offline"))]
     fn toggle_auto_check_updates(&mut self, cx: &mut Context<Self>) {
         self.settings.auto_check_updates = !self.settings.auto_check_updates;
         save_settings(&self.settings);
         cx.notify();
     }
 
+    #[cfg(not(feature = "offline"))]
     fn open_update_fallback_page(&mut self, cx: &mut Context<Self>) {
         if let Err(err) = updater::open_fallback_url() {
             self.append_log(LogCategory::Error, err, cx);
         }
     }
 
+    #[cfg(not(feature = "offline"))]
     fn start_update_check(&mut self, manual: bool, cx: &mut Context<Self>) {
         if self.update_busy {
             return;
@@ -1705,6 +1738,7 @@ impl MainView {
         .detach();
     }
 
+    #[cfg(not(feature = "offline"))]
     fn start_self_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.update_busy {
             return;
@@ -2469,18 +2503,23 @@ impl MainView {
     fn on_dismiss_overlay(&mut self, _: &DismissOverlay, window: &mut Window, cx: &mut Context<Self>) {
         if self.palette.open {
             self.close_command_palette(window, cx);
-        } else if self.update_modal_open {
-            self.close_update_modal(window, cx);
-        } else if self.active_dropdown.is_some() {
-            self.active_dropdown = None;
-            cx.notify();
-        } else if self.plot_cursor_a_t.is_some() || self.plot_cursor_b_t.is_some() {
-            self.plot_cursor_a_t = None;
-            self.plot_cursor_b_t = None;
-            cx.notify();
-        } else if self.selected_log_seq.is_some() {
-            self.selected_log_seq = None;
-            cx.notify();
+        } else {
+            #[cfg(not(feature = "offline"))]
+            if self.update_modal_open {
+                self.close_update_modal(window, cx);
+                return;
+            }
+            if self.active_dropdown.is_some() {
+                self.active_dropdown = None;
+                cx.notify();
+            } else if self.plot_cursor_a_t.is_some() || self.plot_cursor_b_t.is_some() {
+                self.plot_cursor_a_t = None;
+                self.plot_cursor_b_t = None;
+                cx.notify();
+            } else if self.selected_log_seq.is_some() {
+                self.selected_log_seq = None;
+                cx.notify();
+            }
         }
     }
 
@@ -3966,89 +4005,19 @@ impl MainView {
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_language(cx)))
                             .child(lang.short_label()),
                     )
-                    .child({
-                        let update_info = self.update_available.clone();
-                        let has_update = update_info.is_some();
-                        let is_checking = self.update_busy
-                            && matches!(self.update_state, UpdateUiState::Checking);
-                        let tooltip_text: SharedString = if let Some(ref info) = update_info {
-                            format!("Update available: v{}", info.version).into()
-                        } else if is_checking {
-                            tr(lang, "top.update_checking").into()
-                        } else {
-                            tr(lang, "top.update_check").into()
-                        };
-
-                        div()
-                            .id("btn-check-updates")
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .gap(px(4.0))
-                            .px(if has_update { px(7.0) } else { px(6.5) })
-                            .py(px(4.0))
-                            .rounded(px(6.0))
-                            .bg(if has_update { t.accent_soft } else { t.card_bg })
-                            .border_1()
-                            .border_color(if has_update { t.accent } else { t.border })
-                            .text_color(if has_update || is_checking {
-                                t.accent
-                            } else {
-                                t.text_muted
-                            })
-                            .cursor_pointer()
-                            .hover(move |s| {
-                                s.bg(t.card_hover)
-                                    .border_color(if has_update {
-                                        t.accent
-                                    } else {
-                                        t.border_hover
-                                    })
-                                    .text_color(if has_update {
-                                        t.accent
-                                    } else {
-                                        t.text_primary
-                                    })
-                            })
-                            .tooltip(move |_window, cx| {
-                                cx.new(|_| SimpleTooltip {
-                                    text: tooltip_text.clone(),
-                                    bg: tip_bg,
-                                    border: tip_border,
-                                    text_color: tip_text,
-                                })
-                                .into()
-                            })
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                let should_check = this.update_available.is_none();
-                                this.open_update_modal(should_check, window, cx);
-                            }))
-                            .when(has_update, |el| {
-                                el.child(
-                                    div()
-                                        .w(px(5.5))
-                                        .h(px(5.5))
-                                        .rounded(px(99.0))
-                                        .bg(t.accent),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .line_height(px(14.0))
-                                    .child(if is_checking { "…" } else { "↻" }),
-                            )
-                            .when_some(update_info, |el, info| {
-                                el.child(
-                                    div()
-                                        .text_size(px(10.5))
-                                        .line_height(px(14.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .child(format!("v{}", info.version)),
-                                )
-                            })
-                    })
+                    .when_some(
+                        {
+                            #[cfg(not(feature = "offline"))]
+                            {
+                                Some(self.render_update_button(lang, t, tip_bg, tip_border, tip_text, cx))
+                            }
+                            #[cfg(feature = "offline")]
+                            {
+                                Option::<gpui::AnyElement>::None
+                            }
+                        },
+                        |el, btn| el.child(btn),
+                    )
                     .child(
                         div()
                             .id("theme-toggle-btn")
@@ -6611,6 +6580,7 @@ impl MainView {
             ActiveDropdown::Settings => {
                 let lang = self.settings.language;
                 let sendto_reg = self.sendto_registered;
+                #[cfg(not(feature = "offline"))]
                 let auto_upd = self.settings.auto_check_updates;
                 let snap_dir = default_snapshots_dir().display().to_string();
 
@@ -6756,24 +6726,36 @@ impl MainView {
                                 .on_click(cx.listener(|this, _, _, cx| this.toggle_theme(cx))),
                             ),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(field_label(tr(lang, "settings.auto_update"), t))
-                            .child(
-                                small_button(
-                                    "settings-auto-update-btn",
-                                    if auto_upd { "ON" } else { "OFF" },
-                                    auto_upd,
-                                    true,
-                                    t,
+                    .when_some(
+                        {
+                            #[cfg(not(feature = "offline"))]
+                            {
+                                Some(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(field_label(tr(lang, "settings.auto_update"), t))
+                                        .child(
+                                            small_button(
+                                                "settings-auto-update-btn",
+                                                if auto_upd { "ON" } else { "OFF" },
+                                                auto_upd,
+                                                true,
+                                                t,
+                                            )
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.toggle_auto_check_updates(cx);
+                                            })),
+                                        ),
                                 )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.toggle_auto_check_updates(cx);
-                                })),
-                            ),
+                            }
+                            #[cfg(feature = "offline")]
+                            {
+                                Option::<gpui::Div>::None
+                            }
+                        },
+                        |el, row| el.child(row),
                     )
                     .child(
                         div()
@@ -7575,6 +7557,100 @@ impl MainView {
         )
     }
 
+    #[cfg(not(feature = "offline"))]
+    fn render_update_button(
+        &self,
+        lang: Language,
+        t: Theme,
+        tip_bg: Hsla,
+        tip_border: Hsla,
+        tip_text: Hsla,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let update_info = self.update_available.clone();
+        let has_update = update_info.is_some();
+        let is_checking = self.update_busy && matches!(self.update_state, UpdateUiState::Checking);
+        let tooltip_text: SharedString = if let Some(ref info) = update_info {
+            format!("Update available: v{}", info.version).into()
+        } else if is_checking {
+            tr(lang, "top.update_checking").into()
+        } else {
+            tr(lang, "top.update_check").into()
+        };
+
+        div()
+            .id("btn-check-updates")
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(4.0))
+            .px(if has_update { px(7.0) } else { px(6.5) })
+            .py(px(4.0))
+            .rounded(px(6.0))
+            .bg(if has_update { t.accent_soft } else { t.card_bg })
+            .border_1()
+            .border_color(if has_update { t.accent } else { t.border })
+            .text_color(if has_update || is_checking {
+                t.accent
+            } else {
+                t.text_muted
+            })
+            .cursor_pointer()
+            .hover(move |s| {
+                s.bg(t.card_hover)
+                    .border_color(if has_update {
+                        t.accent
+                    } else {
+                        t.border_hover
+                    })
+                    .text_color(if has_update {
+                        t.accent
+                    } else {
+                        t.text_primary
+                    })
+            })
+            .tooltip(move |_window, cx| {
+                cx.new(|_| SimpleTooltip {
+                    text: tooltip_text.clone(),
+                    bg: tip_bg,
+                    border: tip_border,
+                    text_color: tip_text,
+                })
+                .into()
+            })
+            .on_click(cx.listener(|this, _, window, cx| {
+                let should_check = this.update_available.is_none();
+                this.open_update_modal(should_check, window, cx);
+            }))
+            .when(has_update, |el| {
+                el.child(
+                    div()
+                        .w(px(5.5))
+                        .h(px(5.5))
+                        .rounded(px(99.0))
+                        .bg(t.accent),
+                )
+            })
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .line_height(px(14.0))
+                    .child(if is_checking { "…" } else { "↻" }),
+            )
+            .when_some(update_info, |el, info| {
+                el.child(
+                    div()
+                        .text_size(px(10.5))
+                        .line_height(px(14.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(format!("v{}", info.version)),
+                )
+            })
+            .into_any_element()
+    }
+
+    #[cfg(not(feature = "offline"))]
     fn render_update_modal(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         if !self.update_modal_open {
             return None;
@@ -8404,7 +8480,19 @@ impl Render for MainView {
                     ),
             )
             .children(self.render_dropdown_overlay(cx))
-            .children(self.render_update_modal(cx))
+            .when_some(
+                {
+                    #[cfg(not(feature = "offline"))]
+                    {
+                        self.render_update_modal(cx)
+                    }
+                    #[cfg(feature = "offline")]
+                    {
+                        Option::<gpui::AnyElement>::None
+                    }
+                },
+                |el, modal| el.child(modal),
+            )
             .children(palette_overlay)
     }
 }
@@ -8506,6 +8594,7 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
+#[cfg(not(feature = "offline"))]
 fn format_bytes_mb(bytes: u64) -> String {
     let mb = bytes as f64 / (1024.0 * 1024.0);
     if mb >= 0.1 {
@@ -8515,6 +8604,7 @@ fn format_bytes_mb(bytes: u64) -> String {
     }
 }
 
+#[cfg(not(feature = "offline"))]
 fn summarize_release_notes(notes: &str) -> Option<String> {
     let lines: Vec<&str> = notes
         .lines()

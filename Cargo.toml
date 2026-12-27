@@ -7,6 +7,9 @@ license = "MIT"
 description = "Fast native Windows Serial / TCP / VISA communication monitor built with Rust and GPUI"
 readme = "README.md"
 
+[features]
+offline = []
+
 [dependencies]
 async-channel = "2.5"
 chrono = { version = "0.4", features = ["serde"] }
