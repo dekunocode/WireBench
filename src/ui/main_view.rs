@@ -1,4 +1,5 @@
 use std::cell::Cell;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -11,10 +12,16 @@ use gpui::{
     canvas, div, prelude::*, px, relative, uniform_list,
 };
 
+use crate::demo::DemoStreamGenerator;
+use crate::i18n::{Language, tr};
+use crate::macros::{
+    DEFAULT_MACRO_REPEAT_MS, MACRO_REPEAT_OPTIONS_MS, MacroItem, MacroPayloadFormat,
+    default_macros, encode_macro_payload,
+};
 use crate::plot::{
-    CsvLogger, DisplayPaneMode, POLL_INTERVAL_OPTIONS_MS, PlotScaleMode, PlotStore,
-    PlotTimeWindow, PollController, PollTickAction, format_axis_value, format_poll_interval,
-    parse_numeric_line,
+    CsvHeaderTracker, CsvLogger, DetectedFormat, DisplayPaneMode, POLL_INTERVAL_OPTIONS_MS,
+    PlotScaleMode, PlotStore, PlotTimeWindow, PollController, PollTickAction, format_axis_value,
+    format_poll_interval, import_log_or_csv_file, parse_telemetry_line,
 };
 use crate::protocol::{
     LogCategory, LogEntry, LogStore, ReceiveDelimiterMode, ReceiveFrameAssembler, SequenceStep,
@@ -22,6 +29,7 @@ use crate::protocol::{
     parse_hex_bytes, parse_idn_display_name, parse_mixed_text, sanitize_single_line_log,
     should_visa_read_after_send, to_hex,
 };
+use crate::sendto;
 use crate::settings::{
     AppSettings, CommandPreset, ConnectionProfile, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH,
     StoredWindowBounds, default_presets_for_mode, save_settings,
@@ -35,6 +43,13 @@ use crate::transport::visa::{
     VISA_TIMEOUT_OPTIONS, VisaBackend, VisaDllStatus, VisaError, VisaSession, create_visa_backend,
 };
 use crate::transport::{CommMode, TransportEvent};
+use crate::trigger::{
+    NumericOp, TriggerEngine, TriggerKind, default_snapshots_dir,
+};
+use crate::ui::command_palette::{
+    CommandPaletteState, PaletteItem, PaletteLabels, PaletteSelectNext, PaletteSelectPrev,
+    filter_items, keycap, render_command_palette,
+};
 use crate::ui::plot_view::{PlotCanvasData, render_plot_canvas, screen_x_to_time};
 use crate::ui::text_input::{TextInput, TextInputEvent};
 use crate::ui::theme::Theme;
@@ -57,6 +72,11 @@ actions!(
         ToggleConnect,
         TogglePlotPause,
         DismissOverlay,
+        ToggleCommandPalette,
+        ImportFile,
+        ToggleDemoStream,
+        ToggleTrigger,
+        ToggleMacroShelf,
     ]
 );
 
@@ -66,6 +86,11 @@ pub fn register_key_bindings(cx: &mut App) {
         KeyBinding::new("ctrl-f", FocusSearch, None),
         KeyBinding::new("ctrl-l", ClearLogs, None),
         KeyBinding::new("ctrl-s", SaveLogs, None),
+        KeyBinding::new("ctrl-k", ToggleCommandPalette, None),
+        KeyBinding::new("ctrl-o", ImportFile, None),
+        KeyBinding::new("ctrl-d", ToggleDemoStream, None),
+        KeyBinding::new("ctrl-t", ToggleTrigger, None),
+        KeyBinding::new("ctrl-m", ToggleMacroShelf, None),
         KeyBinding::new("ctrl-1", PaneLog, None),
         KeyBinding::new("ctrl-2", PanePlot, None),
         KeyBinding::new("ctrl-3", PaneSplit, None),
@@ -85,6 +110,45 @@ enum ActiveDropdown {
     PollInterval,
     Profiles,
     PresetEditor,
+    Settings,
+    TriggerEditor,
+    MacroEditor,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PaletteAction {
+    ToggleConnect,
+    ToggleDemoStream,
+    ToggleTrigger,
+    OpenTriggerEditor,
+    ToggleMacroShelf,
+    OpenMacroEditor,
+    ImportFile,
+    PaneSplit,
+    PanePlot,
+    PaneLog,
+    TogglePlotPause,
+    SaveLogs,
+    ClearAll,
+    ToggleTheme,
+    ToggleLanguage,
+    ToggleSendTo,
+    OpenSettings,
+    CheckUpdates,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToastKind {
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
+#[derive(Debug, Clone)]
+struct ToastMessage {
+    kind: ToastKind,
+    text: String,
 }
 
 #[derive(Debug, Clone)]
@@ -101,6 +165,7 @@ enum UpdateUiState {
 
 enum ActiveConnection {
     None,
+    Demo,
     Serial(SerialConnection),
     Tcp(TcpConnection),
     Visa {
@@ -142,13 +207,14 @@ pub struct MainView {
     log_scroll: UniformListScrollHandle,
     selected_log_seq: Option<u64>,
 
-    // Plotter, CSV logger & auto-query polling (opt-in)
+    // Plotter, auto-inference, CSV logger & auto-query polling
     pane_mode: DisplayPaneMode,
     plot_store: PlotStore,
     plot_canvas_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     plot_hover_t: Option<f64>,
     plot_cursor_a_t: Option<f64>,
     plot_cursor_b_t: Option<f64>,
+    plot_trigger_marker: Option<(f64, String)>,
     split_container_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     split_dragging: bool,
     csv_logger: Option<CsvLogger>,
@@ -157,6 +223,31 @@ pub struct MainView {
     poll_cmd_index: usize,
     poll_task: Option<Task<()>>,
     sequence_task: Option<Task<()>>,
+    has_received_any_data: bool,
+    user_chose_log_only: bool,
+    detected_format: Option<DetectedFormat>,
+    csv_header_tracker: CsvHeaderTracker,
+
+    // Demo stream (v0.4.0)
+    demo_gen: DemoStreamGenerator,
+    demo_task: Option<Task<()>>,
+
+    // Protocol Trigger & Anomaly Snapshot (v0.4.0)
+    trigger_engine: TriggerEngine,
+    trigger_channel_input: Entity<TextInput>,
+    trigger_threshold_input: Entity<TextInput>,
+    trigger_pattern_input: Entity<TextInput>,
+
+    // Macro Shelf & Periodic Send (v0.4.0)
+    macro_name_input: Entity<TextInput>,
+    macro_payload_input: Entity<TextInput>,
+    macro_edit_id: Option<u64>,
+    macro_edit_format: MacroPayloadFormat,
+    macro_edit_delim: TxDelimiter,
+    macro_edit_repeat_ms: u64,
+    active_macro_repeat_id: Option<u64>,
+    macro_repeat_gen: u64,
+    macro_repeat_task: Option<Task<()>>,
 
     // Inputs & history
     tcp_host_input: Entity<TextInput>,
@@ -170,6 +261,13 @@ pub struct MainView {
     history: Vec<String>,
     history_index: usize,
     _subscriptions: Vec<Subscription>,
+
+    // deku-ux-kit: Command Palette, SendTo & Toast
+    palette: CommandPaletteState,
+    sendto_registered: bool,
+    toast: Option<ToastMessage>,
+    toast_gen: u64,
+    _toast_task: Option<Task<()>>,
 
     // UI overlays & modal guard
     active_dropdown: Option<ActiveDropdown>,
@@ -189,9 +287,15 @@ impl Focusable for MainView {
 }
 
 impl MainView {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>, settings: AppSettings) -> Self {
+    pub fn new(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        settings: AppSettings,
+        initial_import_paths: Vec<PathBuf>,
+    ) -> Self {
         let focus_handle = cx.focus_handle();
         let theme = settings.theme.to_theme();
+        let lang = settings.language;
         let main_hwnd = extract_hwnd(window);
 
         let tcp_host_input = cx.new(|cx| {
@@ -230,7 +334,7 @@ impl MainView {
         let search_input = cx.new(|cx| {
             TextInput::new(
                 "log-search-input",
-                "Search logs...",
+                tr(lang, "log.search_ph"),
                 "",
                 28.0,
                 false,
@@ -239,9 +343,9 @@ impl MainView {
             )
         });
         let composer_placeholder = if settings.view_mode == ViewMode::Hex {
-            "Hex bytes e.g. 02 41 03 0xFF (Enter to send)"
+            tr(lang, "composer.ph_hex")
         } else {
-            "Command or [STX]DATA[ETX] (Enter to send, Up/Down for history)"
+            tr(lang, "composer.ph_text")
         };
         let composer_input = cx.new(|cx| {
             TextInput::new(
@@ -289,7 +393,92 @@ impl MainView {
             )
         });
 
+        let trigger_channel_input = cx.new(|cx| {
+            TextInput::new(
+                "trigger-channel-input",
+                "temp",
+                settings.trigger.channel.clone(),
+                28.0,
+                true,
+                theme,
+                cx,
+            )
+        });
+        let trigger_threshold_input = cx.new(|cx| {
+            TextInput::new(
+                "trigger-threshold-input",
+                "80.0",
+                format!("{}", settings.trigger.threshold),
+                28.0,
+                true,
+                theme,
+                cx,
+            )
+        });
+        let trigger_pattern_input = cx.new(|cx| {
+            TextInput::new(
+                "trigger-pattern-input",
+                "ERROR|FAULT",
+                settings.trigger.pattern.clone(),
+                28.0,
+                true,
+                theme,
+                cx,
+            )
+        });
+
+        let macro_name_input = cx.new(|cx| {
+            TextInput::new(
+                "macro-name-input",
+                tr(lang, "macro.name_placeholder"),
+                "",
+                28.0,
+                false,
+                theme,
+                cx,
+            )
+        });
+        let macro_payload_input = cx.new(|cx| {
+            TextInput::new(
+                "macro-payload-input",
+                tr(lang, "macro.payload_ascii_ph"),
+                "",
+                28.0,
+                true,
+                theme,
+                cx,
+            )
+        });
+
+        let palette = CommandPaletteState::new(tr(lang, "palette.placeholder"), theme, cx);
+
         let mut subscriptions = Vec::new();
+        subscriptions.push(cx.subscribe_in(
+            &palette.input,
+            window,
+            |this, _, ev: &TextInputEvent, window, cx| match ev {
+                TextInputEvent::Changed => {
+                    this.palette.selected_index = 0;
+                    cx.notify();
+                }
+                TextInputEvent::HistoryUp => {
+                    let len = this.filtered_palette_len(cx);
+                    this.palette.move_selection(-1, len);
+                    cx.notify();
+                }
+                TextInputEvent::HistoryDown => {
+                    let len = this.filtered_palette_len(cx);
+                    this.palette.move_selection(1, len);
+                    cx.notify();
+                }
+                TextInputEvent::Submit => {
+                    this.execute_selected_palette_item(window, cx);
+                }
+                TextInputEvent::Escape => {
+                    this.close_command_palette(window, cx);
+                }
+            },
+        ));
         subscriptions.push(cx.subscribe(
             &search_input,
             |this, _, ev: &TextInputEvent, cx| {
@@ -372,12 +561,88 @@ impl MainView {
                 _ => {}
             },
         ));
+        subscriptions.push(cx.subscribe(
+            &trigger_channel_input,
+            |this, _, ev: &TextInputEvent, cx| match ev {
+                TextInputEvent::Changed => {
+                    this.settings.trigger.channel =
+                        this.trigger_channel_input.read(cx).text().trim().to_string();
+                }
+                TextInputEvent::Submit => this.apply_trigger_inputs(true, cx),
+                TextInputEvent::Escape => {
+                    this.active_dropdown = None;
+                    cx.notify();
+                }
+                _ => {}
+            },
+        ));
+        subscriptions.push(cx.subscribe(
+            &trigger_threshold_input,
+            |this, _, ev: &TextInputEvent, cx| match ev {
+                TextInputEvent::Changed => {
+                    if let Ok(v) = this
+                        .trigger_threshold_input
+                        .read(cx)
+                        .text()
+                        .trim()
+                        .parse::<f64>()
+                        && v.is_finite()
+                    {
+                        this.settings.trigger.threshold = v;
+                    }
+                }
+                TextInputEvent::Submit => this.apply_trigger_inputs(true, cx),
+                TextInputEvent::Escape => {
+                    this.active_dropdown = None;
+                    cx.notify();
+                }
+                _ => {}
+            },
+        ));
+        subscriptions.push(cx.subscribe(
+            &trigger_pattern_input,
+            |this, _, ev: &TextInputEvent, cx| match ev {
+                TextInputEvent::Changed => {
+                    this.settings.trigger.pattern =
+                        this.trigger_pattern_input.read(cx).text().trim().to_string();
+                }
+                TextInputEvent::Submit => this.apply_trigger_inputs(true, cx),
+                TextInputEvent::Escape => {
+                    this.active_dropdown = None;
+                    cx.notify();
+                }
+                _ => {}
+            },
+        ));
+        subscriptions.push(cx.subscribe(
+            &macro_name_input,
+            |this, _, ev: &TextInputEvent, cx| match ev {
+                TextInputEvent::Submit => this.save_macro_editor(cx),
+                TextInputEvent::Escape => {
+                    this.active_dropdown = None;
+                    cx.notify();
+                }
+                _ => {}
+            },
+        ));
+        subscriptions.push(cx.subscribe(
+            &macro_payload_input,
+            |this, _, ev: &TextInputEvent, cx| match ev {
+                TextInputEvent::Submit => this.save_macro_editor(cx),
+                TextInputEvent::Escape => {
+                    this.active_dropdown = None;
+                    cx.notify();
+                }
+                _ => {}
+            },
+        ));
 
         let visa_backend: Arc<dyn VisaBackend> = Arc::from(create_visa_backend(
             settings.visa_use_mock,
             &settings.visa_dll_path,
         ));
         let visa_status = visa_backend.status();
+        let sendto_registered = sendto::is_registered();
 
         let mut view = Self {
             focus_handle,
@@ -409,6 +674,7 @@ impl MainView {
             plot_hover_t: None,
             plot_cursor_a_t: None,
             plot_cursor_b_t: None,
+            plot_trigger_marker: None,
             split_container_bounds: Rc::new(Cell::new(None)),
             split_dragging: false,
             csv_logger: None,
@@ -417,6 +683,25 @@ impl MainView {
             poll_cmd_index: 0,
             poll_task: None,
             sequence_task: None,
+            has_received_any_data: false,
+            user_chose_log_only: false,
+            detected_format: None,
+            csv_header_tracker: CsvHeaderTracker::default(),
+            demo_gen: DemoStreamGenerator::new(),
+            demo_task: None,
+            trigger_engine: TriggerEngine::new(),
+            trigger_channel_input,
+            trigger_threshold_input,
+            trigger_pattern_input,
+            macro_name_input,
+            macro_payload_input,
+            macro_edit_id: None,
+            macro_edit_format: MacroPayloadFormat::Ascii,
+            macro_edit_delim: TxDelimiter::CrLf,
+            macro_edit_repeat_ms: DEFAULT_MACRO_REPEAT_MS,
+            active_macro_repeat_id: None,
+            macro_repeat_gen: 0,
+            macro_repeat_task: None,
             tcp_host_input,
             tcp_port_input,
             visa_resource_input,
@@ -428,6 +713,11 @@ impl MainView {
             history: Vec::new(),
             history_index: 0,
             _subscriptions: subscriptions,
+            palette,
+            sendto_registered,
+            toast: None,
+            toast_gen: 0,
+            _toast_task: None,
             active_dropdown: None,
             is_dialog_open: false,
             update_available: None,
@@ -438,7 +728,7 @@ impl MainView {
 
         view.append_log(
             LogCategory::System,
-            format!("WireBench ready — VISA: {}", view.visa_status.detail_text()),
+            format!("WireBench v{CURRENT_VERSION} ready — VISA: {}", view.visa_status.detail_text()),
             cx,
         );
         view.refresh_serial_ports(cx);
@@ -452,7 +742,848 @@ impl MainView {
         ) {
             view.start_update_check(false, cx);
         }
+        if let Some(first_path) = initial_import_paths.first() {
+            view.import_file_path(first_path, cx);
+        }
+        window.focus(&view.focus_handle, cx);
         view
+    }
+
+    fn t(&self, key: &str) -> &'static str {
+        tr(self.settings.language, key)
+    }
+
+    fn show_toast(&mut self, kind: ToastKind, text: impl Into<String>, cx: &mut Context<Self>) {
+        self.toast = Some(ToastMessage {
+            kind,
+            text: text.into(),
+        });
+        self.toast_gen = self.toast_gen.wrapping_add(1);
+        let toast_id = self.toast_gen;
+        self._toast_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_secs(5))
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.toast_gen == toast_id {
+                    view.toast = None;
+                    cx.notify();
+                }
+            });
+        }));
+        cx.notify();
+    }
+
+    fn toggle_language(&mut self, cx: &mut Context<Self>) {
+        self.settings.language = self.settings.language.toggle();
+        let lang = self.settings.language;
+        let composer_ph = if self.settings.view_mode == ViewMode::Hex {
+            tr(lang, "composer.ph_hex")
+        } else {
+            tr(lang, "composer.ph_text")
+        };
+        self.composer_input
+            .update(cx, |i, cx| i.set_placeholder(composer_ph, cx));
+        self.search_input
+            .update(cx, |i, cx| i.set_placeholder(tr(lang, "log.search_ph"), cx));
+        self.palette
+            .set_placeholder(tr(lang, "palette.placeholder"), cx);
+        self.macro_name_input
+            .update(cx, |i, cx| i.set_placeholder(tr(lang, "macro.name_placeholder"), cx));
+        let macro_ph = if self.macro_edit_format == MacroPayloadFormat::Hex {
+            tr(lang, "macro.payload_hex_ph")
+        } else {
+            tr(lang, "macro.payload_ascii_ph")
+        };
+        self.macro_payload_input
+            .update(cx, |i, cx| i.set_placeholder(macro_ph, cx));
+        save_settings(&self.settings);
+        cx.notify();
+    }
+
+    fn toggle_sendto(&mut self, cx: &mut Context<Self>) {
+        let was_reg = sendto::is_registered();
+        if was_reg {
+            match sendto::unregister() {
+                Ok(_) => {
+                    self.sendto_registered = sendto::is_registered();
+                    let msg = self.t("sendto.toast_unregistered");
+                    self.show_toast(ToastKind::Info, msg, cx);
+                }
+                Err(err) => {
+                    self.sendto_registered = sendto::is_registered();
+                    self.show_toast(
+                        ToastKind::Error,
+                        format!("{}: {err}", self.t("sendto.toast_failed")),
+                        cx,
+                    );
+                }
+            }
+        } else {
+            match sendto::register() {
+                Ok(_) => {
+                    self.sendto_registered = sendto::is_registered();
+                    let msg = self.t("sendto.toast_registered");
+                    self.show_toast(ToastKind::Success, msg, cx);
+                }
+                Err(err) => {
+                    self.sendto_registered = sendto::is_registered();
+                    self.show_toast(
+                        ToastKind::Error,
+                        format!("{}: {err}", self.t("sendto.toast_failed")),
+                        cx,
+                    );
+                }
+            }
+        }
+    }
+
+    fn toggle_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_dialog_open || self.is_update_in_progress() {
+            return;
+        }
+        if self.palette.open {
+            self.close_command_palette(window, cx);
+        } else {
+            self.active_dropdown = None;
+            self.update_modal_open = false;
+            self.sendto_registered = sendto::is_registered();
+            self.palette.open(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn close_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.palette.close(&self.focus_handle, window, cx);
+        cx.notify();
+    }
+
+    fn build_palette_items(&self) -> Vec<PaletteItem<PaletteAction>> {
+        let lang = self.settings.language;
+        let demo_active = matches!(self.connection, ActiveConnection::Demo);
+        let trig_on = self.settings.trigger.enabled;
+        let sendto_reg = self.sendto_registered;
+        vec![
+            PaletteItem {
+                action: PaletteAction::ToggleDemoStream,
+                title: tr(
+                    lang,
+                    if demo_active {
+                        "palette.cmd.demo_stop"
+                    } else {
+                        "palette.cmd.demo_start"
+                    },
+                )
+                .into(),
+                subtitle: Some(tr(lang, "palette.cmd.demo_sub").into()),
+                shortcut: Some("Ctrl+D"),
+                keywords: "demo stream sample wave test sensor デモ 波形 ストリーム 試す サンプル"
+                    .into(),
+                enabled: true,
+            },
+            PaletteItem {
+                action: PaletteAction::ToggleConnect,
+                title: tr(lang, "palette.cmd.connect").into(),
+                subtitle: Some(tr(lang, "palette.cmd.connect_sub").into()),
+                shortcut: Some("F5"),
+                keywords: "connect disconnect serial tcp visa port 接続 切断".into(),
+                enabled: true,
+            },
+            PaletteItem {
+                action: PaletteAction::ToggleTrigger,
+                title: tr(
+                    lang,
+                    if trig_on {
+                        "palette.cmd.trigger_off"
+                    } else {
+                        "palette.cmd.trigger_on"
+                    },
+                )
+                .into(),
+                subtitle: Some(self.settings.trigger.summary()),
+                shortcut: Some("Ctrl+T"),
+                keywords: "trigger watch anomaly snapshot pause トリガー 異常 監視 スナップショット"
+                    .into(),
+                enabled: true,
+            },
+            PaletteItem {
+                action: PaletteAction::OpenTriggerEditor,
+                title: tr(lang, "palette.cmd.trigger_cfg").into(),
+                subtitle: Some(tr(lang, "palette.cmd.trigger_cfg_sub").into()),
+                shortcut: None,
+                keywords: "trigger config rule threshold error fault トリガー 設定 閾値 条件".into(),
+                enabled: true,
+            },
+            PaletteItem {
+                action: PaletteAction::ToggleMacroShelf,
+                title: tr(lang, "palette.cmd.macro_toggle").into(),
+                subtitle: None,
+                shortcut: Some("Ctrl+M"),
+                keywords: "macro shelf buttons hex periodic repeat マクロ 棚 ボタン 送信".into(),
+                enabled: true,
+            },
+            PaletteItem {
+                action: PaletteAction::OpenMacroEditor,
+                title: tr(lang, "palette.cmd.macro_edit").into(),
+                subtitle: None,
+                shortcut: None,
+                keywords: "macro edit add hex ascii periodic マクロ 編集 追加 周期".into(),
+                enabled: true,
+            },
+            PaletteItem {
+                action: PaletteAction::ImportFile,
+                title: tr(lang, "palette.cmd.import").into(),
+                subtitle: Some(tr(lang, "palette.cmd.import_sub").into()),
+                shortcut: Some("Ctrl+O"),
+                keywords: "open import csv log file plot 開く インポート ファイル 波形".into(),
+                enabled: !self.is_dialog_open,
+            },
+            PaletteItem {
+                action: PaletteAction::PaneSplit,
+                title: tr(lang, "palette.cmd.pane_split").into(),
+                subtitle: None,
+                shortcut: Some("Ctrl+3"),
+                keywords: "split view plot log 分割 表示".into(),
+                enabled: true,
+            },
+            PaletteItem {
+                action: PaletteAction::PanePlot,
+                title: tr(lang, "palette.cmd.pane_plot").into(),
+                subtitle: None,
+                shortcut: Some("Ctrl+2"),
+                keywords: "plot graph waveform 波形 グラフ".into(),
+                enabled: true,
+            },
+            PaletteItem {
+                action: PaletteAction::PaneLog,
+                title: tr(lang, "palette.cmd.pane_log").into(),
+                subtitle: None,
+                shortcut: Some("Ctrl+1"),
+                keywords: "log terminal text ログ".into(),
+                enabled: true,
+            },
+            PaletteItem {
+                action: PaletteAction::TogglePlotPause,
+                title: tr(lang, "palette.cmd.pause_plot").into(),
+                subtitle: None,
+                shortcut: Some("Space"),
+                keywords: "pause resume freeze waveform 一時停止 再開".into(),
+                enabled: true,
+            },
+            PaletteItem {
+                action: PaletteAction::SaveLogs,
+                title: tr(lang, "palette.cmd.save_log").into(),
+                subtitle: None,
+                shortcut: Some("Ctrl+S"),
+                keywords: "save export log file 保存 ログ".into(),
+                enabled: !self.is_dialog_open,
+            },
+            PaletteItem {
+                action: PaletteAction::ClearAll,
+                title: tr(lang, "palette.cmd.clear").into(),
+                subtitle: None,
+                shortcut: Some("Ctrl+L"),
+                keywords: "clear reset logs plot クリア 消去".into(),
+                enabled: true,
+            },
+            PaletteItem {
+                action: PaletteAction::ToggleTheme,
+                title: tr(lang, "palette.cmd.theme").into(),
+                subtitle: Some(self.settings.theme.label().into()),
+                shortcut: None,
+                keywords: "theme dark light appearance テーマ ダーク ライト 外観".into(),
+                enabled: true,
+            },
+            PaletteItem {
+                action: PaletteAction::ToggleLanguage,
+                title: tr(lang, "palette.cmd.language").into(),
+                subtitle: Some(lang.display_name().into()),
+                shortcut: None,
+                keywords: "language ja en japanese english locale 言語 日本語 英語".into(),
+                enabled: true,
+            },
+            PaletteItem {
+                action: PaletteAction::ToggleSendTo,
+                title: tr(
+                    lang,
+                    if sendto_reg {
+                        "palette.cmd.sendto_unreg"
+                    } else {
+                        "palette.cmd.sendto_reg"
+                    },
+                )
+                .into(),
+                subtitle: Some(tr(lang, "palette.cmd.sendto_sub").into()),
+                shortcut: None,
+                keywords: "sendto explorer shell shortcut right click 送る 登録 解除".into(),
+                enabled: true,
+            },
+            PaletteItem {
+                action: PaletteAction::OpenSettings,
+                title: tr(lang, "palette.cmd.settings").into(),
+                subtitle: None,
+                shortcut: None,
+                keywords: "settings preferences sendto 設定".into(),
+                enabled: true,
+            },
+            PaletteItem {
+                action: PaletteAction::CheckUpdates,
+                title: tr(lang, "palette.cmd.updates").into(),
+                subtitle: Some(format!("v{CURRENT_VERSION}")),
+                shortcut: None,
+                keywords: "update version release check 更新 アップデート".into(),
+                enabled: !self.is_dialog_open,
+            },
+        ]
+    }
+
+    fn filtered_palette_len(&self, cx: &App) -> usize {
+        let items = self.build_palette_items();
+        filter_items(&items, self.palette.query(cx)).len()
+    }
+
+    fn execute_selected_palette_item(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let items = self.build_palette_items();
+        let filtered = filter_items(&items, self.palette.query(cx));
+        if filtered.is_empty() {
+            return;
+        }
+        let pos = self.palette.selected_index.min(filtered.len() - 1);
+        let item = &items[filtered[pos]];
+        if item.enabled {
+            let action = item.action;
+            self.execute_palette_action(action, window, cx);
+        }
+    }
+
+    fn execute_palette_action(
+        &mut self,
+        action: PaletteAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_command_palette(window, cx);
+        match action {
+            PaletteAction::ToggleConnect => self.toggle_connect(cx),
+            PaletteAction::ToggleDemoStream => self.toggle_demo_stream(cx),
+            PaletteAction::ToggleTrigger => self.toggle_trigger_enabled(cx),
+            PaletteAction::OpenTriggerEditor => self.open_trigger_editor(cx),
+            PaletteAction::ToggleMacroShelf => self.toggle_macro_shelf(cx),
+            PaletteAction::OpenMacroEditor => self.open_macro_editor(cx),
+            PaletteAction::ImportFile => self.open_import_file_dialog(cx),
+            PaletteAction::PaneSplit => self.set_pane_mode(DisplayPaneMode::Split, cx),
+            PaletteAction::PanePlot => self.set_pane_mode(DisplayPaneMode::Plot, cx),
+            PaletteAction::PaneLog => self.set_pane_mode(DisplayPaneMode::Log, cx),
+            PaletteAction::TogglePlotPause => {
+                self.plot_store.toggle_paused();
+                cx.notify();
+            }
+            PaletteAction::SaveLogs => self.save_logs_dialog(cx),
+            PaletteAction::ClearAll => {
+                self.clear_logs(cx);
+                self.plot_store.clear();
+                self.trigger_engine.clear();
+                self.plot_trigger_marker = None;
+                self.detected_format = None;
+                self.csv_header_tracker.reset();
+                cx.notify();
+            }
+            PaletteAction::ToggleTheme => self.toggle_theme(cx),
+            PaletteAction::ToggleLanguage => self.toggle_language(cx),
+            PaletteAction::ToggleSendTo => self.toggle_sendto(cx),
+            PaletteAction::OpenSettings => {
+                self.sendto_registered = sendto::is_registered();
+                self.active_dropdown = Some(ActiveDropdown::Settings);
+                cx.notify();
+            }
+            PaletteAction::CheckUpdates => {
+                let should_check = self.update_available.is_none();
+                self.open_update_modal(should_check, window, cx);
+            }
+        }
+    }
+
+    fn toggle_demo_stream(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.connection, ActiveConnection::Demo) {
+            self.disconnect(cx);
+        } else {
+            self.start_demo_stream(cx);
+        }
+    }
+
+    fn start_demo_stream(&mut self, cx: &mut Context<Self>) {
+        if self.is_connected() || self.is_connecting {
+            self.close_active_connection();
+        }
+        self.active_dropdown = None;
+        self.flush_generation = self.flush_generation.wrapping_add(1);
+        self.flush_task = None;
+        self.frame_assembler.clear();
+        self.csv_header_tracker.reset();
+        self.rx_bytes = 0;
+        self.tx_bytes = 0;
+        self.has_received_any_data = true;
+        self.user_chose_log_only = false;
+        self.plot_store.clear();
+        self.plot_store.set_paused(false);
+        self.plot_trigger_marker = None;
+        self.trigger_engine.clear();
+        self.demo_gen = DemoStreamGenerator::new();
+        self.connection_gen = self.connection_gen.wrapping_add(1);
+        let demo_gen_id = self.connection_gen;
+        self.connection = ActiveConnection::Demo;
+        self.sync_input_disabled_states(cx);
+
+        if self.pane_mode == DisplayPaneMode::Log {
+            self.pane_mode = DisplayPaneMode::Split;
+        }
+
+        let start_msg = match self.settings.language {
+            Language::Ja => {
+                "デモ波形ストリーム開始 (4ch: temp, hum, volt, curr · 周期異常スパイク付)"
+            }
+            Language::En => {
+                "Demo waveform stream started (4ch: temp, hum, volt, curr + periodic anomaly spike)"
+            }
+        };
+        self.append_log(LogCategory::System, start_msg, cx);
+        self.show_toast(ToastKind::Info, start_msg, cx);
+
+        // Emit first 2 samples immediately so graph appears within 1 frame!
+        for _ in 0..2 {
+            let lines = self.demo_gen.next_lines();
+            for line in lines {
+                self.rx_bytes = self.rx_bytes.saturating_add(line.len() as u64 + 2);
+                self.emit_received_frame(line.as_bytes(), "[CRLF]", cx);
+            }
+        }
+        self.scroll_log_to_bottom_if_auto();
+
+        self.demo_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
+                let keep_going = this.update(cx, |view, cx| -> bool {
+                    if view.connection_gen != demo_gen_id
+                        || !matches!(view.connection, ActiveConnection::Demo)
+                    {
+                        return false;
+                    }
+                    let lines = view.demo_gen.next_lines();
+                    for line in lines {
+                        view.rx_bytes = view.rx_bytes.saturating_add(line.len() as u64 + 2);
+                        view.emit_received_frame(line.as_bytes(), "[CRLF]", cx);
+                    }
+                    view.scroll_log_to_bottom_if_auto();
+                    cx.notify();
+                    true
+                });
+                if !matches!(keep_going, Ok(true)) {
+                    break;
+                }
+            }
+        }));
+        cx.notify();
+    }
+
+    fn import_file_path(&mut self, path: &Path, cx: &mut Context<Self>) {
+        match import_log_or_csv_file(path) {
+            Ok(data) => {
+                self.plot_store.clear();
+                self.plot_store.set_paused(false);
+                self.plot_trigger_marker = None;
+                self.trigger_engine.clear();
+                self.csv_header_tracker.reset();
+                self.has_received_any_data = true;
+                self.user_chose_log_only = false;
+                self.detected_format = data.detected_format;
+
+                for row in &data.rows {
+                    let (seq, _) = self
+                        .logs
+                        .push_with_seq(LogEntry::new(LogCategory::Receive, row.raw_line.clone()));
+                    if !row.pairs.is_empty() {
+                        self.plot_store
+                            .push_pairs_at_with_log_seq(row.elapsed_s, &row.pairs, Some(seq));
+                    }
+                }
+                if data.total_points > 0 {
+                    self.pane_mode = DisplayPaneMode::Split;
+                }
+                self.scroll_log_to_bottom_if_auto();
+
+                let file_name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.display().to_string());
+                let ch_count = self.plot_store.channels().len();
+                let msg = match self.settings.language {
+                    Language::Ja => format!(
+                        "インポート完了: {file_name} ({} 点 / {ch_count} ch)",
+                        data.total_points
+                    ),
+                    Language::En => format!(
+                        "Imported {file_name} ({} pts / {ch_count} ch)",
+                        data.total_points
+                    ),
+                };
+                self.push_log_no_notify(LogCategory::System, msg.clone());
+                self.scroll_log_to_bottom_if_auto();
+                self.show_toast(ToastKind::Success, msg, cx);
+            }
+            Err(err) => {
+                self.append_log(LogCategory::Error, err.clone(), cx);
+                self.show_toast(ToastKind::Error, err, cx);
+            }
+        }
+    }
+
+    fn open_import_file_dialog(&mut self, cx: &mut Context<Self>) {
+        if self.is_dialog_open {
+            return;
+        }
+        self.active_dropdown = None;
+        self.is_dialog_open = true;
+        cx.notify();
+
+        let mut dialog = rfd::AsyncFileDialog::new()
+            .set_title("Import Log / CSV")
+            .add_filter("Log / CSV / Text", &["csv", "log", "txt", "json"]);
+        if let Some(hwnd) = self.main_hwnd.as_ref() {
+            dialog = dialog.set_parent(hwnd);
+        }
+
+        cx.spawn(async move |this, cx| {
+            let picked = dialog.pick_file().await.map(|h| h.path().to_path_buf());
+            let _ = this.update(cx, |view, cx| {
+                view.is_dialog_open = false;
+                if let Some(path) = picked {
+                    view.import_file_path(&path, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn toggle_trigger_enabled(&mut self, cx: &mut Context<Self>) {
+        self.settings.trigger.enabled = !self.settings.trigger.enabled;
+        if self.settings.trigger.enabled {
+            self.trigger_engine.rearm();
+            self.plot_trigger_marker = None;
+            let msg = format!(
+                "{}: {}",
+                self.t("trigger.status_armed"),
+                self.settings.trigger.summary()
+            );
+            self.show_toast(ToastKind::Info, msg, cx);
+        } else {
+            self.trigger_engine.finalize_pending_post();
+            let msg = self.t("trigger.status_off");
+            self.show_toast(ToastKind::Info, msg, cx);
+        }
+        save_settings(&self.settings);
+        cx.notify();
+    }
+
+    fn open_trigger_editor(&mut self, cx: &mut Context<Self>) {
+        let ch = self.settings.trigger.channel.clone();
+        let thr = format!("{}", self.settings.trigger.threshold);
+        let pat = self.settings.trigger.pattern.clone();
+        self.trigger_channel_input
+            .update(cx, |i, cx| i.set_text_silent(ch, cx));
+        self.trigger_threshold_input
+            .update(cx, |i, cx| i.set_text_silent(thr, cx));
+        self.trigger_pattern_input
+            .update(cx, |i, cx| i.set_text_silent(pat, cx));
+        self.active_dropdown = Some(ActiveDropdown::TriggerEditor);
+        cx.notify();
+    }
+
+    fn apply_trigger_inputs(&mut self, close_modal: bool, cx: &mut Context<Self>) {
+        self.settings.trigger.channel = self
+            .trigger_channel_input
+            .read(cx)
+            .text()
+            .trim()
+            .to_string();
+        if let Ok(v) = self
+            .trigger_threshold_input
+            .read(cx)
+            .text()
+            .trim()
+            .parse::<f64>()
+            && v.is_finite()
+        {
+            self.settings.trigger.threshold = v;
+        }
+        self.settings.trigger.pattern = self
+            .trigger_pattern_input
+            .read(cx)
+            .text()
+            .trim()
+            .to_string();
+        self.settings.trigger = self.settings.trigger.sanitized();
+        self.trigger_engine.rearm();
+        save_settings(&self.settings);
+        if close_modal {
+            self.active_dropdown = None;
+        }
+        let msg = format!(
+            "Trigger: {} ({})",
+            if self.settings.trigger.enabled { "ON" } else { "OFF" },
+            self.settings.trigger.summary()
+        );
+        self.show_toast(ToastKind::Info, msg, cx);
+        cx.notify();
+    }
+
+    fn rearm_trigger_and_resume(&mut self, cx: &mut Context<Self>) {
+        self.trigger_engine.rearm();
+        self.plot_trigger_marker = None;
+        self.plot_store.set_paused(false);
+        let msg = match self.settings.language {
+            Language::Ja => "トリガーを再監視し、波形を再開しました",
+            Language::En => "Trigger re-armed and waveform resumed",
+        };
+        self.show_toast(ToastKind::Info, msg, cx);
+        cx.notify();
+    }
+
+    fn toggle_macro_shelf(&mut self, cx: &mut Context<Self>) {
+        self.settings.macro_shelf_open = !self.settings.macro_shelf_open;
+        save_settings(&self.settings);
+        cx.notify();
+    }
+
+    fn open_macro_editor(&mut self, cx: &mut Context<Self>) {
+        self.macro_edit_id = None;
+        self.macro_edit_format = MacroPayloadFormat::Ascii;
+        self.macro_edit_delim = TxDelimiter::CrLf;
+        self.macro_edit_repeat_ms = DEFAULT_MACRO_REPEAT_MS;
+        self.macro_name_input
+            .update(cx, |i, cx| i.set_text_silent("", cx));
+        let ph = self.t("macro.payload_ascii_ph");
+        self.macro_payload_input.update(cx, |i, cx| {
+            i.set_text_silent("", cx);
+            i.set_placeholder(ph, cx);
+        });
+        self.active_dropdown = Some(ActiveDropdown::MacroEditor);
+        cx.notify();
+    }
+
+    fn start_edit_macro(&mut self, item: &MacroItem, cx: &mut Context<Self>) {
+        self.macro_edit_id = Some(item.id);
+        self.macro_edit_format = item.format;
+        self.macro_edit_delim = item.delimiter;
+        self.macro_edit_repeat_ms = item.repeat_ms;
+        let name = item.name.clone();
+        let payload = item.payload.clone();
+        let ph = if item.format == MacroPayloadFormat::Hex {
+            self.t("macro.payload_hex_ph")
+        } else {
+            self.t("macro.payload_ascii_ph")
+        };
+        self.macro_name_input
+            .update(cx, |i, cx| i.set_text_silent(name, cx));
+        self.macro_payload_input.update(cx, |i, cx| {
+            i.set_text_silent(payload, cx);
+            i.set_placeholder(ph, cx);
+        });
+        cx.notify();
+    }
+
+    fn save_macro_editor(&mut self, cx: &mut Context<Self>) {
+        let payload = self.macro_payload_input.read(cx).text().trim().to_string();
+        if payload.is_empty() {
+            return;
+        }
+        let raw_name = self.macro_name_input.read(cx).text().trim().to_string();
+        let name = if raw_name.is_empty() {
+            truncate_chars(&payload, 14)
+        } else {
+            raw_name
+        };
+
+        let candidate = MacroItem {
+            id: self.macro_edit_id.unwrap_or(0),
+            name,
+            payload,
+            format: self.macro_edit_format,
+            delimiter: self.macro_edit_delim,
+            repeat_ms: self.macro_edit_repeat_ms,
+        };
+        if let Err(err) = encode_macro_payload(
+            &candidate,
+            self.settings.encoding,
+            self.settings.show_delimiter_tags,
+        ) {
+            self.show_toast(ToastKind::Error, err, cx);
+            return;
+        }
+
+        let list = self.settings.macros.get_or_insert_with(default_macros);
+        if let Some(edit_id) = self.macro_edit_id
+            && let Some(existing) = list.iter_mut().find(|m| m.id == edit_id)
+        {
+            *existing = candidate;
+        } else {
+            let next_id = list.iter().map(|m| m.id).max().unwrap_or(0) + 1;
+            let mut item = candidate;
+            item.id = next_id;
+            list.push(item);
+        }
+
+        self.macro_edit_id = None;
+        self.macro_name_input
+            .update(cx, |i, cx| i.set_text_silent("", cx));
+        self.macro_payload_input
+            .update(cx, |i, cx| i.set_text_silent("", cx));
+        save_settings(&self.settings);
+        cx.notify();
+    }
+
+    fn delete_macro_item(&mut self, id: u64, cx: &mut Context<Self>) {
+        if self.active_macro_repeat_id == Some(id) {
+            self.stop_macro_repeat(cx);
+        }
+        let list = self.settings.macros.get_or_insert_with(default_macros);
+        list.retain(|m| m.id != id);
+        if self.macro_edit_id == Some(id) {
+            self.macro_edit_id = None;
+        }
+        save_settings(&self.settings);
+        cx.notify();
+    }
+
+    fn reset_macros_to_default(&mut self, cx: &mut Context<Self>) {
+        self.stop_macro_repeat(cx);
+        self.settings.macros = None;
+        self.macro_edit_id = None;
+        save_settings(&self.settings);
+        cx.notify();
+    }
+
+    fn send_macro_item(&mut self, item: &MacroItem, cx: &mut Context<Self>) -> bool {
+        if !self.is_connected() {
+            let msg = match self.settings.language {
+                Language::Ja => "未接続です（接続するかデモ波形を開始してください）",
+                Language::En => "Not connected (connect or start Demo stream first)",
+            };
+            self.append_log(LogCategory::Error, msg, cx);
+            self.show_toast(ToastKind::Warning, msg, cx);
+            return false;
+        }
+        let (payload, display_tx) = match encode_macro_payload(
+            item,
+            self.settings.encoding,
+            self.settings.show_delimiter_tags,
+        ) {
+            Ok(v) => v,
+            Err(err) => {
+                self.append_log(LogCategory::Error, err.clone(), cx);
+                self.show_toast(ToastKind::Error, err, cx);
+                return false;
+            }
+        };
+        let is_hex = item.format == MacroPayloadFormat::Hex;
+        self.send_raw_bytes(payload, display_tx, &item.payload, is_hex, false, cx)
+    }
+
+    fn toggle_macro_repeat(&mut self, macro_id: u64, cx: &mut Context<Self>) {
+        if self.active_macro_repeat_id == Some(macro_id) {
+            self.stop_macro_repeat(cx);
+            return;
+        }
+        if !self.is_connected() {
+            let msg = match self.settings.language {
+                Language::Ja => "周期送信を開始するには接続またはデモ波形を開始してください",
+                Language::En => "Connect or start Demo stream before starting periodic macro send",
+            };
+            self.show_toast(ToastKind::Warning, msg, cx);
+            return;
+        }
+        let Some(item) = self
+            .settings
+            .active_macros()
+            .into_iter()
+            .find(|m| m.id == macro_id)
+        else {
+            return;
+        };
+
+        self.macro_repeat_gen = self.macro_repeat_gen.wrapping_add(1);
+        let loop_gen = self.macro_repeat_gen;
+        let conn_gen = self.connection_gen;
+        self.active_macro_repeat_id = Some(macro_id);
+        let interval_ms = item.repeat_ms.max(50);
+
+        let start_msg = match self.settings.language {
+            Language::Ja => format!("周期マクロ送信開始: {} ({})", item.name, item.repeat_label()),
+            Language::En => format!("Periodic macro started: {} ({})", item.name, item.repeat_label()),
+        };
+        self.append_log(LogCategory::System, start_msg.clone(), cx);
+        self.show_toast(ToastKind::Info, start_msg, cx);
+
+        // Send immediately on toggle ON
+        if !self.send_macro_item(&item, cx) {
+            self.stop_macro_repeat(cx);
+            return;
+        }
+
+        self.macro_repeat_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(interval_ms))
+                    .await;
+                let keep_going = this.update(cx, |view, cx| -> bool {
+                    if view.macro_repeat_gen != loop_gen
+                        || view.connection_gen != conn_gen
+                        || view.active_macro_repeat_id != Some(macro_id)
+                        || !view.is_connected()
+                    {
+                        return false;
+                    }
+                    let Some(cur) = view
+                        .settings
+                        .active_macros()
+                        .into_iter()
+                        .find(|m| m.id == macro_id)
+                    else {
+                        view.stop_macro_repeat(cx);
+                        return false;
+                    };
+                    if matches!(view.connection, ActiveConnection::Visa { .. }) && view.visa_busy {
+                        return true;
+                    }
+                    if !view.send_macro_item(&cur, cx) {
+                        view.stop_macro_repeat(cx);
+                        return false;
+                    }
+                    true
+                });
+                if !matches!(keep_going, Ok(true)) {
+                    break;
+                }
+            }
+        }));
+        cx.notify();
+    }
+
+    fn stop_macro_repeat(&mut self, cx: &mut Context<Self>) {
+        let was_active = self.active_macro_repeat_id.take().is_some();
+        self.macro_repeat_gen = self.macro_repeat_gen.wrapping_add(1);
+        self.macro_repeat_task = None;
+        if was_active {
+            let msg = match self.settings.language {
+                Language::Ja => "周期マクロ送信を停止しました",
+                Language::En => "Periodic macro stopped",
+            };
+            self.push_log_no_notify(LogCategory::System, msg);
+            self.scroll_log_to_bottom_if_auto();
+            cx.notify();
+        }
     }
 
     fn is_update_in_progress(&self) -> bool {
@@ -732,6 +1863,11 @@ impl MainView {
         self.poll_cmd_index = 0;
         self.poll_task = None;
         self.sequence_task = None;
+        self.demo_task = None;
+        self.active_macro_repeat_id = None;
+        self.macro_repeat_gen = self.macro_repeat_gen.wrapping_add(1);
+        self.macro_repeat_task = None;
+        self.trigger_engine.finalize_pending_post();
         self.flush_generation = self.flush_generation.wrapping_add(1);
         self.flush_task = None;
         // Drop the receiver task BEFORE closing Serial/TCP so any blocked send_blocking
@@ -756,7 +1892,7 @@ impl MainView {
             && let Some(frame) = self.frame_assembler.flush_pending(self.settings.rx_delimiter)
         {
             let decoded = self.settings.encoding.decode(&frame.payload);
-            self.ingest_numeric_text(&decoded, None);
+            self.ingest_numeric_text_without_ui(&decoded, None);
         }
         self.close_active_connection();
         if let Some(mut logger) = self.csv_logger.take() {
@@ -778,10 +1914,11 @@ impl MainView {
 
     fn connection_label(&self) -> String {
         if self.is_connecting {
-            return "Connecting...".into();
+            return self.t("top.connecting").into();
         }
         match &self.connection {
-            ActiveConnection::None => "Disconnected".into(),
+            ActiveConnection::None => self.t("top.disconnected").into(),
+            ActiveConnection::Demo => self.t("top.demo_connected").into(),
             ActiveConnection::Serial(_) => format!(
                 "{} @ {}",
                 self.settings.serial_port, self.settings.serial_baud_rate
@@ -841,7 +1978,7 @@ impl MainView {
             );
         }
         for frame in frames {
-            self.emit_received_frame(&frame.payload, frame.delimiter_tag);
+            self.emit_received_frame(&frame.payload, frame.delimiter_tag, cx);
         }
 
         if self.frame_assembler.has_pending() && mode == ReceiveDelimiterMode::Auto {
@@ -869,29 +2006,32 @@ impl MainView {
         self.flush_generation = self.flush_generation.wrapping_add(1);
         self.flush_task = None;
         if let Some(frame) = self.frame_assembler.flush_pending(self.settings.rx_delimiter) {
-            self.emit_received_frame(&frame.payload, frame.delimiter_tag);
+            self.emit_received_frame(&frame.payload, frame.delimiter_tag, cx);
             self.scroll_log_to_bottom_if_auto();
             cx.notify();
         }
     }
 
-    fn is_plot_or_csv_active(&self) -> bool {
-        self.pane_mode != DisplayPaneMode::Log || self.csv_logger.is_some()
-    }
-
-    fn ingest_numeric_text(&mut self, decoded: &str, log_seq: Option<u64>) {
+    fn ingest_numeric_text_without_ui(&mut self, decoded: &str, log_seq: Option<u64>) {
         for raw_line in decoded.split(['\r', '\n']) {
             let trimmed = raw_line.trim();
             if trimmed.is_empty() {
                 continue;
             }
-            let pairs = parse_numeric_line(trimmed);
+            if self.csv_header_tracker.try_consume_header(trimmed) {
+                continue;
+            }
+            let pairs = if let Some(row) = self.csv_header_tracker.parse_csv_row(trimmed) {
+                row.pairs
+            } else if let Some(parsed) = parse_telemetry_line(trimmed) {
+                parsed.pairs
+            } else {
+                continue;
+            };
             if pairs.is_empty() {
                 continue;
             }
-            if self.pane_mode != DisplayPaneMode::Log {
-                self.plot_store.push_pairs_with_log_seq(&pairs, log_seq);
-            }
+            self.plot_store.push_pairs_with_log_seq(&pairs, log_seq);
             if let Some(logger) = self.csv_logger.as_mut()
                 && let Err(err) = logger.write_sample(&pairs)
             {
@@ -907,16 +2047,121 @@ impl MainView {
         }
     }
 
-    fn emit_received_frame(&mut self, payload: &[u8], tag: &str) {
+    fn ingest_telemetry_and_trigger(
+        &mut self,
+        decoded: &str,
+        log_seq: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
+        let snap_dir = default_snapshots_dir();
+        for raw_line in decoded.split(['\r', '\n']) {
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if self.csv_header_tracker.try_consume_header(trimmed) {
+                self.detected_format = Some(DetectedFormat::Csv);
+                continue;
+            }
+            let (fmt_opt, pairs) =
+                if let Some(row) = self.csv_header_tracker.parse_csv_row(trimmed) {
+                    (Some(DetectedFormat::Csv), row.pairs)
+                } else if let Some(parsed) = parse_telemetry_line(trimmed) {
+                    (Some(parsed.format), parsed.pairs)
+                } else {
+                    (None, Vec::new())
+                };
+
+            let elapsed_s = self.plot_store.elapsed_since_start();
+
+            if !pairs.is_empty() {
+                if let Some(fmt) = fmt_opt {
+                    self.detected_format = Some(fmt);
+                }
+                self.plot_store
+                    .push_pairs_at_with_log_seq(elapsed_s, &pairs, log_seq);
+
+                // Auto-open Split waveform plot on the very first telemetry sample ("繋いだ瞬間にもうグラフが出る")
+                if self.pane_mode == DisplayPaneMode::Log && !self.user_chose_log_only {
+                    self.pane_mode = DisplayPaneMode::Split;
+                }
+
+                if let Some(logger) = self.csv_logger.as_mut()
+                    && let Err(err) = logger.write_sample(&pairs)
+                {
+                    let mut failed = self.csv_logger.take();
+                    if let Some(l) = failed.as_mut() {
+                        let _ = l.finish();
+                    }
+                    self.push_log_no_notify(
+                        LogCategory::Error,
+                        format!("CSV recording stopped: {err}"),
+                    );
+                }
+            }
+
+            // Record into ±5s ring buffer and evaluate protocol trigger
+            match self.trigger_engine.record_and_check(
+                elapsed_s,
+                trimmed,
+                &pairs,
+                &self.settings.trigger,
+                &snap_dir,
+            ) {
+                Ok(Some(snap)) => {
+                    if self.settings.trigger.auto_pause {
+                        self.plot_store.set_paused(true);
+                    }
+                    self.plot_trigger_marker = Some((snap.fired_at_s, snap.reason.clone()));
+                    let csv_name = snap
+                        .csv_path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| snap.csv_path.display().to_string());
+                    let toast_msg = match self.settings.language {
+                        Language::Ja => format!(
+                            "トリガー発火 ({}) — 波形を一時停止し {} を保存しました",
+                            snap.reason, csv_name
+                        ),
+                        Language::En => format!(
+                            "Trigger fired ({}) — Paused & saved {} + .log",
+                            snap.reason, csv_name
+                        ),
+                    };
+                    let log_name = snap
+                        .log_path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| snap.log_path.display().to_string());
+                    self.push_log_no_notify(
+                        LogCategory::System,
+                        format!(
+                            "TRIGGER FIRED ({}) -> {} + {}",
+                            snap.reason, csv_name, log_name
+                        ),
+                    );
+                    self.show_toast(ToastKind::Warning, toast_msg, cx);
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    self.push_log_no_notify(
+                        LogCategory::Error,
+                        format!("Trigger snapshot failed: {err}"),
+                    );
+                }
+            }
+        }
+    }
+
+    fn emit_received_frame(&mut self, payload: &[u8], tag: &str, cx: &mut Context<Self>) {
+        self.has_received_any_data = true;
         let decoded = self.settings.encoding.decode(payload);
         let mut text = sanitize_single_line_log(&decoded, self.settings.show_delimiter_tags);
         if self.settings.show_delimiter_tags && !tag.is_empty() {
             text.push_str(tag);
         }
         let (seq, _) = self.logs.push_with_seq(LogEntry::new(LogCategory::Receive, text));
-        if self.is_plot_or_csv_active() {
-            self.ingest_numeric_text(&decoded, Some(seq));
-        }
+        self.ingest_telemetry_and_trigger(&decoded, Some(seq), cx);
     }
 
     fn push_log_no_notify(&mut self, category: LogCategory, message: impl Into<String>) -> bool {
@@ -988,6 +2233,17 @@ impl MainView {
             .update(cx, |i, cx| i.set_theme(theme, cx));
         self.preset_cmd_input
             .update(cx, |i, cx| i.set_theme(theme, cx));
+        self.trigger_channel_input
+            .update(cx, |i, cx| i.set_theme(theme, cx));
+        self.trigger_threshold_input
+            .update(cx, |i, cx| i.set_theme(theme, cx));
+        self.trigger_pattern_input
+            .update(cx, |i, cx| i.set_theme(theme, cx));
+        self.macro_name_input
+            .update(cx, |i, cx| i.set_theme(theme, cx));
+        self.macro_payload_input
+            .update(cx, |i, cx| i.set_theme(theme, cx));
+        self.palette.set_theme(theme, cx);
         save_settings(&self.settings);
         cx.notify();
     }
@@ -1175,8 +2431,45 @@ impl MainView {
         }
     }
 
+    fn on_toggle_command_palette(
+        &mut self,
+        _: &ToggleCommandPalette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_command_palette(window, cx);
+    }
+
+    fn on_import_file(&mut self, _: &ImportFile, _: &mut Window, cx: &mut Context<Self>) {
+        self.open_import_file_dialog(cx);
+    }
+
+    fn on_toggle_demo_stream(
+        &mut self,
+        _: &ToggleDemoStream,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_demo_stream(cx);
+    }
+
+    fn on_toggle_trigger(&mut self, _: &ToggleTrigger, _: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_trigger_enabled(cx);
+    }
+
+    fn on_toggle_macro_shelf(
+        &mut self,
+        _: &ToggleMacroShelf,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_macro_shelf(cx);
+    }
+
     fn on_dismiss_overlay(&mut self, _: &DismissOverlay, window: &mut Window, cx: &mut Context<Self>) {
-        if self.update_modal_open {
+        if self.palette.open {
+            self.close_command_palette(window, cx);
+        } else if self.update_modal_open {
             self.close_update_modal(window, cx);
         } else if self.active_dropdown.is_some() {
             self.active_dropdown = None;
@@ -1197,10 +2490,11 @@ impl MainView {
         }
         self.flush_pending_frame(cx);
         self.settings.view_mode = mode;
+        let lang = self.settings.language;
         let placeholder = if mode == ViewMode::Hex {
-            "Hex bytes e.g. 02 41 03 0xFF (Enter to send)"
+            tr(lang, "composer.ph_hex")
         } else {
-            "Command or [STX]DATA[ETX] (Enter to send, Up/Down for history)"
+            tr(lang, "composer.ph_text")
         };
         self.composer_input
             .update(cx, |i, cx| i.set_placeholder(placeholder, cx));
@@ -1406,6 +2700,7 @@ impl MainView {
         if self.pane_mode == mode {
             return;
         }
+        self.user_chose_log_only = mode == DisplayPaneMode::Log;
         self.pane_mode = mode;
         if mode != DisplayPaneMode::Plot {
             self.scroll_log_to_bottom_if_auto();
@@ -2028,8 +3323,30 @@ impl MainView {
                 (bytes, disp, false)
             };
 
+        self.send_raw_bytes(payload, display_tx, raw, is_hex_send, force_read, cx)
+    }
+
+    fn send_raw_bytes(
+        &mut self,
+        payload: Vec<u8>,
+        display_tx: String,
+        raw_cmd: &str,
+        is_hex_send: bool,
+        force_read: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
         match &self.connection {
             ActiveConnection::None => false,
+            ActiveConnection::Demo => {
+                self.tx_bytes = self.tx_bytes.saturating_add(payload.len() as u64);
+                let reply = self.demo_gen.reply_for_command(&payload, &display_tx);
+                self.append_log(LogCategory::Transmit, display_tx, cx);
+                self.rx_bytes = self.rx_bytes.saturating_add(reply.len() as u64 + 2);
+                self.emit_received_frame(reply.as_bytes(), "[CRLF]", cx);
+                self.scroll_log_to_bottom_if_auto();
+                cx.notify();
+                true
+            }
             ActiveConnection::Serial(conn) => match conn.write(&payload) {
                 Ok(n) => {
                     self.tx_bytes = self.tx_bytes.saturating_add(n as u64);
@@ -2062,12 +3379,12 @@ impl MainView {
                     return false;
                 }
                 let read_after = should_visa_read_after_send(
-                    raw,
+                    raw_cmd,
                     force_read,
                     is_hex_send,
                     self.settings.visa_read_after_send,
                 );
-                let parse_idn = !is_hex_send && (force_read || is_idn_query(raw));
+                let parse_idn = !is_hex_send && (force_read || is_idn_query(raw_cmd));
                 let session_arc = Arc::clone(session);
                 let op_gen = self.connection_gen;
                 self.visa_busy = true;
@@ -2264,35 +3581,45 @@ impl MainView {
 
     fn render_top_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
+        let lang = self.settings.language;
         let connected = self.is_connected();
+        let demo_active = matches!(self.connection, ActiveConnection::Demo);
         let locked = self.is_session_locked();
         let collapsed = self.settings.sidebar_collapsed;
         let profile_label = self
             .settings
             .active_profile
             .as_deref()
-            .map(|n| truncate_chars(n, 16))
-            .unwrap_or_else(|| "Profiles".to_string());
+            .map(|n| truncate_chars(n, 14))
+            .unwrap_or_else(|| tr(lang, "top.profiles").to_string());
+
+        let tip_bg = t.bar_bg;
+        let tip_border = t.border_subtle;
+        let tip_text = t.text_primary;
+        let pal_tip: SharedString = tr(lang, "top.palette_tooltip").into();
+        let set_tip: SharedString = tr(lang, "top.settings_tooltip").into();
+        let lang_tip: SharedString = tr(lang, "top.lang_tooltip").into();
 
         div()
             .w_full()
             .h(px(46.0))
-            .px(px(12.0))
+            .px(px(10.0))
             .bg(t.bar_bg)
             .border_b_1()
             .border_color(t.border)
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(10.0))
+            .gap(px(8.0))
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
+                    .gap(px(7.0))
                     .child(
                         div()
                             .id("sidebar-toggle-btn")
+                            .flex_shrink_0()
                             .w(px(26.0))
                             .h(px(26.0))
                             .rounded(px(5.0))
@@ -2321,7 +3648,8 @@ impl MainView {
                     .child(
                         div()
                             .id("profile-picker-btn")
-                            .px(px(8.0))
+                            .flex_shrink_0()
+                            .px(px(7.0))
                             .py(px(3.0))
                             .rounded(px(5.0))
                             .bg(t.card_bg)
@@ -2329,7 +3657,7 @@ impl MainView {
                             .border_color(t.border)
                             .flex()
                             .items_center()
-                            .gap(px(5.0))
+                            .gap(px(4.0))
                             .text_size(px(11.0))
                             .text_color(t.text_secondary)
                             .cursor_pointer()
@@ -2346,10 +3674,11 @@ impl MainView {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
+                    .gap(px(6.0))
                     .child(
                         // Mode switcher
                         div()
+                            .flex_shrink_0()
                             .flex()
                             .items_center()
                             .p(px(2.0))
@@ -2363,7 +3692,7 @@ impl MainView {
                                 let id = SharedString::from(format!("mode-{}", mode.label()));
                                 div()
                                     .id(id)
-                                    .px(px(10.0))
+                                    .px(px(9.0))
                                     .py(px(4.0))
                                     .rounded(px(5.0))
                                     .text_size(px(11.5))
@@ -2394,8 +3723,9 @@ impl MainView {
                             })),
                     )
                     .child(
-                        // Pane switcher (Log | Plot | Split) always accessible in top bar
+                        // Pane switcher (Log | Plot | Split)
                         div()
+                            .flex_shrink_0()
                             .flex()
                             .items_center()
                             .p(px(2.0))
@@ -2406,9 +3736,14 @@ impl MainView {
                             .gap(px(2.0))
                             .children(DisplayPaneMode::ALL.into_iter().map(|pm| {
                                 let active = self.pane_mode == pm;
+                                let pane_label = match pm {
+                                    DisplayPaneMode::Log => tr(lang, "pane.log"),
+                                    DisplayPaneMode::Plot => tr(lang, "pane.plot"),
+                                    DisplayPaneMode::Split => tr(lang, "pane.split"),
+                                };
                                 div()
                                     .id(SharedString::from(format!("pane-mode-{}", pm.label())))
-                                    .px(px(9.0))
+                                    .px(px(8.0))
                                     .py(px(4.0))
                                     .rounded(px(5.0))
                                     .text_size(px(11.5))
@@ -2428,20 +3763,50 @@ impl MainView {
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.set_pane_mode(pm, cx);
                                     }))
-                                    .child(pm.label())
+                                    .child(pane_label)
                             })),
+                    )
+                    .child(
+                        // Quick Demo toggle button
+                        div()
+                            .id("top-demo-toggle-btn")
+                            .flex_shrink_0()
+                            .px(px(8.0))
+                            .py(px(4.0))
+                            .rounded(px(6.0))
+                            .bg(if demo_active { t.danger_bg } else { t.accent_soft })
+                            .border_1()
+                            .border_color(if demo_active { t.danger } else { t.accent_border })
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if demo_active { t.danger } else { t.accent })
+                            .cursor_pointer()
+                            .hover(move |s| {
+                                if demo_active {
+                                    s.bg(t.danger).text_color(t.accent_text)
+                                } else {
+                                    s.bg(t.accent).text_color(t.accent_text)
+                                }
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_demo_stream(cx)))
+                            .child(if demo_active {
+                                tr(lang, "top.demo_stop")
+                            } else {
+                                tr(lang, "top.demo_btn")
+                            }),
                     ),
             )
             .child(
-                // Status pill + RX/TX counters + Theme toggle
+                // Right cluster: Status pill + RX/TX + Palette + Settings + Lang + Update + Theme
                 div()
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
+                    .gap(px(5.0))
                     .child(
                         div()
                             .flex_shrink_0()
-                            .px(px(9.0))
+                            .px(px(8.0))
                             .py(px(4.0))
                             .rounded(px(99.0))
                             .bg(if connected { t.success_bg } else { t.card_bg })
@@ -2449,31 +3814,31 @@ impl MainView {
                             .border_color(if connected { t.success } else { t.border })
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(px(5.0))
                             .child(
                                 div()
-                                    .w(px(7.0))
-                                    .h(px(7.0))
+                                    .w(px(6.5))
+                                    .h(px(6.5))
                                     .rounded(px(99.0))
                                     .bg(if connected { t.success } else { t.text_muted }),
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.5))
+                                    .text_size(px(11.0))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(if connected {
                                         t.success
                                     } else {
                                         t.text_muted
                                     })
-                                    .child(truncate_chars(&self.connection_label(), 28)),
+                                    .child(truncate_chars(&self.connection_label(), 18)),
                             ),
                     )
                     .child(
                         div()
                             .id("counters-reset-btn")
                             .flex_shrink_0()
-                            .px(px(8.0))
+                            .px(px(7.0))
                             .py(px(4.0))
                             .rounded(px(6.0))
                             .bg(t.card_bg)
@@ -2488,9 +3853,9 @@ impl MainView {
                             }))
                             .flex()
                             .items_center()
-                            .gap(px(8.0))
+                            .gap(px(6.0))
                             .font_family("Consolas")
-                            .text_size(px(11.5))
+                            .text_size(px(11.0))
                             .child(
                                 div()
                                     .text_color(t.rx_color)
@@ -2502,6 +3867,105 @@ impl MainView {
                                     .child(format!("TX {}", format_bytes(self.tx_bytes))),
                             ),
                     )
+                    .child(
+                        // Command Palette (Ctrl+K) trigger button
+                        div()
+                            .id("btn-command-palette")
+                            .flex_shrink_0()
+                            .px(px(7.0))
+                            .py(px(4.0))
+                            .rounded(px(6.0))
+                            .bg(t.card_bg)
+                            .border_1()
+                            .border_color(t.border)
+                            .font_family("Consolas")
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(t.accent)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(t.card_hover).border_color(t.accent))
+                            .tooltip(move |_window, cx| {
+                                cx.new(|_| SimpleTooltip {
+                                    text: pal_tip.clone(),
+                                    bg: tip_bg,
+                                    border: tip_border,
+                                    text_color: tip_text,
+                                })
+                                .into()
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_command_palette(window, cx);
+                            }))
+                            .child(">_"),
+                    )
+                    .child(
+                        // Settings / SendTo button
+                        div()
+                            .id("btn-settings-modal")
+                            .flex_shrink_0()
+                            .px(px(7.0))
+                            .py(px(4.0))
+                            .rounded(px(6.0))
+                            .bg(t.card_bg)
+                            .border_1()
+                            .border_color(t.border)
+                            .text_size(px(11.5))
+                            .text_color(t.text_secondary)
+                            .cursor_pointer()
+                            .hover(move |s| {
+                                s.bg(t.card_hover)
+                                    .border_color(t.border_hover)
+                                    .text_color(t.text_primary)
+                            })
+                            .tooltip(move |_window, cx| {
+                                cx.new(|_| SimpleTooltip {
+                                    text: set_tip.clone(),
+                                    bg: tip_bg,
+                                    border: tip_border,
+                                    text_color: tip_text,
+                                })
+                                .into()
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.sendto_registered = sendto::is_registered();
+                                this.active_dropdown = Some(ActiveDropdown::Settings);
+                                cx.notify();
+                            }))
+                            .child("⚙"),
+                    )
+                    .child(
+                        // Language toggle (JA / EN)
+                        div()
+                            .id("btn-language-toggle")
+                            .flex_shrink_0()
+                            .px(px(7.0))
+                            .py(px(4.0))
+                            .rounded(px(6.0))
+                            .bg(t.card_bg)
+                            .border_1()
+                            .border_color(t.border)
+                            .font_family("Consolas")
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.text_secondary)
+                            .cursor_pointer()
+                            .hover(move |s| {
+                                s.bg(t.card_hover)
+                                    .border_color(t.border_hover)
+                                    .text_color(t.text_primary)
+                            })
+                            .tooltip(move |_window, cx| {
+                                cx.new(|_| SimpleTooltip {
+                                    text: lang_tip.clone(),
+                                    bg: tip_bg,
+                                    border: tip_border,
+                                    text_color: tip_text,
+                                })
+                                .into()
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_language(cx)))
+                            .child(lang.short_label()),
+                    )
                     .child({
                         let update_info = self.update_available.clone();
                         let has_update = update_info.is_some();
@@ -2510,13 +3974,10 @@ impl MainView {
                         let tooltip_text: SharedString = if let Some(ref info) = update_info {
                             format!("Update available: v{}", info.version).into()
                         } else if is_checking {
-                            "Checking for updates...".into()
+                            tr(lang, "top.update_checking").into()
                         } else {
-                            "Check for updates".into()
+                            tr(lang, "top.update_check").into()
                         };
-                        let tip_bg = t.bar_bg;
-                        let tip_border = t.border_subtle;
-                        let tip_text = t.text_primary;
 
                         div()
                             .id("btn-check-updates")
@@ -2524,8 +3985,8 @@ impl MainView {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .gap(px(4.5))
-                            .px(if has_update { px(7.5) } else { px(7.0) })
+                            .gap(px(4.0))
+                            .px(if has_update { px(7.0) } else { px(6.5) })
                             .py(px(4.0))
                             .rounded(px(6.0))
                             .bg(if has_update { t.accent_soft } else { t.card_bg })
@@ -2574,7 +4035,7 @@ impl MainView {
                             })
                             .child(
                                 div()
-                                    .text_size(px(12.5))
+                                    .text_size(px(12.0))
                                     .line_height(px(14.0))
                                     .child(if is_checking { "…" } else { "↻" }),
                             )
@@ -2592,13 +4053,13 @@ impl MainView {
                         div()
                             .id("theme-toggle-btn")
                             .flex_shrink_0()
-                            .px(px(9.0))
+                            .px(px(8.0))
                             .py(px(4.0))
                             .rounded(px(6.0))
                             .bg(t.card_bg)
                             .border_1()
                             .border_color(t.border)
-                            .text_size(px(11.5))
+                            .text_size(px(11.0))
                             .text_color(t.text_secondary)
                             .cursor_pointer()
                             .hover(move |s| s.bg(t.card_hover).border_color(t.border_hover))
@@ -2608,8 +4069,363 @@ impl MainView {
             )
     }
 
+    fn render_toast_banner(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let toast = self.toast.as_ref()?;
+        let t = self.theme;
+        let (fg, bg, border) = match toast.kind {
+            ToastKind::Info => (t.accent, t.accent_soft, t.accent_border),
+            ToastKind::Success => (t.success, t.success_bg, t.success),
+            ToastKind::Warning => (t.warning, t.warning_bg, t.warning),
+            ToastKind::Error => (t.danger, t.danger_bg, t.danger),
+        };
+        let text = toast.text.clone();
+        Some(
+            div()
+                .id("inline-toast-banner")
+                .w_full()
+                .px(px(12.0))
+                .py(px(5.0))
+                .bg(bg)
+                .border_b_1()
+                .border_color(border)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(fg)
+                        .truncate()
+                        .child(text),
+                )
+                .child(
+                    div()
+                        .id("toast-dismiss-btn")
+                        .flex_shrink_0()
+                        .px(px(6.0))
+                        .py(px(1.0))
+                        .rounded(px(4.0))
+                        .text_size(px(11.0))
+                        .text_color(fg)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(t.card_hover))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toast = None;
+                            cx.notify();
+                        }))
+                        .child("×"),
+                ),
+        )
+    }
+
+    fn render_onboarding_card(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        if self.is_connected()
+            || self.has_received_any_data
+            || !self.plot_store.channels().is_empty()
+        {
+            return None;
+        }
+        let t = self.theme;
+        let lang = self.settings.language;
+
+        Some(
+            div()
+                .id("onboarding-banner")
+                .w_full()
+                .px(px(14.0))
+                .py(px(12.0))
+                .bg(t.panel_bg)
+                .border_b_1()
+                .border_color(t.accent_border)
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .flex_wrap()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(260.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(3.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(7.0))
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .px(px(6.0))
+                                                .py(px(1.5))
+                                                .rounded(px(4.0))
+                                                .bg(t.accent_soft)
+                                                .border_1()
+                                                .border_color(t.accent_border)
+                                                .text_size(px(10.0))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(t.accent)
+                                                .child(tr(lang, "onboarding.badge")),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(13.0))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(t.text_primary)
+                                                .child(tr(lang, "onboarding.title")),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(t.text_secondary)
+                                        .child(tr(lang, "onboarding.subtitle")),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .id("onboarding-demo-btn")
+                                        .flex_shrink_0()
+                                        .h(px(32.0))
+                                        .px(px(13.0))
+                                        .rounded(px(6.0))
+                                        .bg(t.accent)
+                                        .text_color(t.accent_text)
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(t.accent_hover))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.start_demo_stream(cx);
+                                        }))
+                                        .child(tr(lang, "onboarding.try_demo")),
+                                )
+                                .child(
+                                    div()
+                                        .id("onboarding-import-btn")
+                                        .flex_shrink_0()
+                                        .h(px(32.0))
+                                        .px(px(10.0))
+                                        .rounded(px(6.0))
+                                        .bg(t.card_bg)
+                                        .border_1()
+                                        .border_color(t.border_subtle)
+                                        .text_color(t.text_primary)
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .when(!self.is_dialog_open, |el| {
+                                            el.cursor_pointer()
+                                                .hover(move |s| {
+                                                    s.bg(t.card_hover).border_color(t.accent)
+                                                })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.open_import_file_dialog(cx);
+                                                }))
+                                        })
+                                        .child(tr(lang, "onboarding.open_file")),
+                                ),
+                        ),
+                )
+                .child(
+                    // 3 primary shortcut keycaps
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_wrap()
+                        .gap(px(14.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .child(keycap("F5", t))
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(t.text_muted)
+                                        .child(tr(lang, "onboarding.shortcut_connect")),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .child(keycap("Ctrl+K", t))
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(t.text_muted)
+                                        .child(tr(lang, "onboarding.shortcut_palette")),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .child(keycap("Ctrl+O", t))
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(t.text_muted)
+                                        .child(tr(lang, "onboarding.shortcut_open")),
+                                ),
+                        ),
+                ),
+        )
+    }
+
+    fn render_macro_shelf(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        if !self.settings.macro_shelf_open {
+            return None;
+        }
+        let t = self.theme;
+        let lang = self.settings.language;
+        let macros = self.settings.active_macros();
+        let active_repeat = self.active_macro_repeat_id;
+
+        Some(
+            div()
+                .id("macro-shelf-bar")
+                .w_full()
+                .px(px(12.0))
+                .py(px(5.0))
+                .bg(t.bar_bg)
+                .border_b_1()
+                .border_color(t.border)
+                .flex()
+                .items_center()
+                .flex_wrap()
+                .gap(px(5.0))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(t.text_muted)
+                        .child(tr(lang, "macro.shelf_title")),
+                )
+                .children(macros.into_iter().map(|item| {
+                    let item_for_send = item.clone();
+                    let macro_id = item.id;
+                    let is_looping = active_repeat == Some(macro_id);
+                    let is_hex = item.format == MacroPayloadFormat::Hex;
+                    let badge = item.format_badge();
+                    let repeat_txt = item.repeat_label();
+
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .rounded(px(5.0))
+                        .bg(t.card_bg)
+                        .border_1()
+                        .border_color(if is_looping { t.success } else { t.border })
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("macro-send-{macro_id}")))
+                                .h(px(24.0))
+                                .px(px(6.0))
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(t.card_hover))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.send_macro_item(&item_for_send, cx);
+                                }))
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(t.text_primary)
+                                        .child(item.name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(3.5))
+                                        .py(px(0.5))
+                                        .rounded(px(3.0))
+                                        .bg(if is_hex { t.warning_bg } else { t.accent_soft })
+                                        .font_family("Consolas")
+                                        .text_size(px(9.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(if is_hex { t.warning } else { t.accent })
+                                        .child(badge),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("macro-loop-{macro_id}")))
+                                .h(px(24.0))
+                                .px(px(6.0))
+                                .border_l_1()
+                                .border_color(t.border)
+                                .bg(if is_looping { t.success_bg } else { t.bar_bg })
+                                .flex()
+                                .items_center()
+                                .font_family("Consolas")
+                                .text_size(px(9.5))
+                                .font_weight(if is_looping {
+                                    FontWeight::BOLD
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(if is_looping { t.success } else { t.text_muted })
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(t.card_hover).text_color(t.text_primary))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_macro_repeat(macro_id, cx);
+                                }))
+                                .child(if is_looping {
+                                    format!("■ {repeat_txt}")
+                                } else {
+                                    format!("↻ {repeat_txt}")
+                                }),
+                        )
+                }))
+                .child(div().flex_1())
+                .child(
+                    small_button("macro-shelf-edit-btn", tr(lang, "macro.edit_btn"), false, true, t)
+                        .h(px(24.0))
+                        .on_click(cx.listener(|this, _, _, cx| this.open_macro_editor(cx))),
+                )
+                .child(
+                    small_button("macro-shelf-hide-btn", "×", false, true, t)
+                        .h(px(24.0))
+                        .px(px(6.0))
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_macro_shelf(cx))),
+                ),
+        )
+    }
+
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
+        let lang = self.settings.language;
         let connected = self.is_connected();
         let connecting = self.is_connecting;
         let active_or_connecting = connected || connecting;
@@ -2639,11 +4455,11 @@ impl MainView {
             })
             .on_click(cx.listener(|this, _, _, cx| this.toggle_connect(cx)))
             .child(if connecting {
-                "Cancel Connecting..."
+                tr(lang, "sidebar.cancel_connect")
             } else if connected {
-                "Disconnect"
+                tr(lang, "sidebar.disconnect")
             } else {
-                "Connect"
+                tr(lang, "sidebar.connect")
             });
 
         div()
@@ -3333,7 +5149,7 @@ impl MainView {
                     .child(
                         small_button(
                             "autoscroll-btn",
-                            "Auto-scroll",
+                            tr(self.settings.language, "log.autoscroll"),
                             self.settings.auto_scroll,
                             true,
                             t,
@@ -3345,12 +5161,24 @@ impl MainView {
                         })),
                     )
                     .child(
-                        small_button("save-log-btn", "Save", false, !self.is_dialog_open, t)
-                            .on_click(cx.listener(|this, _, _, cx| this.save_logs_dialog(cx))),
+                        small_button(
+                            "save-log-btn",
+                            tr(self.settings.language, "log.save"),
+                            false,
+                            !self.is_dialog_open,
+                            t,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.save_logs_dialog(cx))),
                     )
                     .child(
-                        small_button("clear-log-btn", "Clear", false, true, t)
-                            .on_click(cx.listener(|this, _, _, cx| this.clear_logs(cx))),
+                        small_button(
+                            "clear-log-btn",
+                            tr(self.settings.language, "log.clear"),
+                            false,
+                            true,
+                            t,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.clear_logs(cx))),
                     ),
             )
             .child(
@@ -3365,7 +5193,7 @@ impl MainView {
                             .flex()
                             .items_center()
                             .gap(px(4.0))
-                            .child(field_label("View:", t))
+                            .child(field_label(tr(self.settings.language, "log.view"), t))
                             .children(ViewMode::ALL.into_iter().map(|vm| {
                                 small_button(
                                     format!("vm-{}", vm.label()),
@@ -3384,7 +5212,7 @@ impl MainView {
                             .flex()
                             .items_center()
                             .gap(px(4.0))
-                            .child(field_label("Enc:", t))
+                            .child(field_label(tr(self.settings.language, "log.enc"), t))
                             .children(TextEncoding::ALL.into_iter().map(|enc| {
                                 small_button(
                                     format!("enc-{}", enc.label()),
@@ -3405,7 +5233,7 @@ impl MainView {
                             .flex()
                             .items_center()
                             .gap(px(4.0))
-                            .child(field_label("RX Delim:", t))
+                            .child(field_label(tr(self.settings.language, "log.rx_delim"), t))
                             .children(ReceiveDelimiterMode::ALL.into_iter().map(|delim| {
                                 small_button(
                                     format!("rxdelim-{}", delim.label()),
@@ -3425,7 +5253,7 @@ impl MainView {
                     .child(
                         small_button(
                             "show-tags-btn",
-                            "Tags",
+                            tr(self.settings.language, "log.tags"),
                             self.settings.show_delimiter_tags,
                             true,
                             t,
@@ -3547,6 +5375,8 @@ impl MainView {
                                         .flex_1()
                                         .min_w_0()
                                         .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .truncate()
                                         .text_color(if entry.category == LogCategory::Error {
                                             t.err_color
                                         } else {
@@ -3669,6 +5499,7 @@ impl MainView {
 
     fn render_plot_panel(&self, split: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
+        let lang = self.settings.language;
         let paused = self.plot_store.is_paused();
         let is_recording = self.csv_logger.is_some();
         let csv_rows = self
@@ -3684,6 +5515,13 @@ impl MainView {
             .visible_bounds_in_window(time_window.seconds())
             .is_some();
         let has_cursors = self.plot_cursor_a_t.is_some() || self.plot_cursor_b_t.is_some();
+        let trig_on = self.settings.trigger.enabled;
+        let trig_fired = self.trigger_engine.is_fired();
+        let trig_summary = self.settings.trigger.summary();
+        let detected_badge = self.detected_format.map(|f| {
+            format!("{}: {}", tr(lang, "plot.auto_fmt_prefix"), f.badge_label())
+        });
+
         let canvas_data = PlotCanvasData::from_store(
             &self.plot_store,
             scale_mode,
@@ -3691,22 +5529,27 @@ impl MainView {
             self.plot_hover_t,
             self.plot_cursor_a_t,
             self.plot_cursor_b_t,
+            self.plot_trigger_marker.clone(),
             t,
             self.plot_canvas_bounds.clone(),
         );
 
         let status_summary = if channels.is_empty() {
             if paused {
-                "PAUSED · Waiting for numeric RX".to_string()
+                format!("{} · {}", tr(lang, "plot.paused"), tr(lang, "plot.waiting"))
             } else {
-                "Waiting for numeric RX".to_string()
+                tr(lang, "plot.waiting").to_string()
             }
         } else {
             format!(
-                "{} ch · {} pts{} · Click=A / Shift+Click=B",
+                "{} ch · {} pts{}",
                 channels.len(),
                 self.plot_store.total_samples(),
-                if paused { " · PAUSED" } else { "" }
+                if paused {
+                    format!(" · {}", tr(lang, "plot.paused"))
+                } else {
+                    String::new()
+                }
             )
         };
 
@@ -3764,10 +5607,89 @@ impl MainView {
                     }),
             )
             .child(if is_recording {
-                format!("Stop CSV ({csv_rows})")
+                format!("{} ({csv_rows})", tr(lang, "plot.stop_csv"))
             } else {
-                "REC CSV".into()
+                tr(lang, "plot.rec_csv").into()
             });
+
+        let trigger_btn_label = if trig_fired {
+            format!("⚡ {}", tr(lang, "trigger.btn_fired"))
+        } else if trig_on {
+            format!("⚡ {}: {}", tr(lang, "trigger.btn_armed"), truncate_chars(&trig_summary, 14))
+        } else {
+            tr(lang, "trigger.btn_off").to_string()
+        };
+
+        let trigger_pill = div()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .rounded(px(5.0))
+            .border_1()
+            .border_color(if trig_fired {
+                t.danger
+            } else if trig_on {
+                t.warning
+            } else {
+                t.border
+            })
+            .bg(if trig_fired {
+                t.danger_bg
+            } else if trig_on {
+                t.warning_bg
+            } else {
+                t.card_bg
+            })
+            .overflow_hidden()
+            .child(
+                div()
+                    .id("plot-trigger-toggle-btn")
+                    .h(px(22.0))
+                    .px(px(7.0))
+                    .flex()
+                    .items_center()
+                    .text_size(px(10.5))
+                    .font_weight(if trig_on || trig_fired {
+                        FontWeight::BOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(if trig_fired {
+                        t.danger
+                    } else if trig_on {
+                        t.warning
+                    } else {
+                        t.text_secondary
+                    })
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(t.card_hover))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if this.trigger_engine.is_fired() {
+                            this.rearm_trigger_and_resume(cx);
+                        } else {
+                            this.toggle_trigger_enabled(cx);
+                        }
+                    }))
+                    .child(trigger_btn_label),
+            )
+            .child(
+                div()
+                    .id("plot-trigger-cfg-btn")
+                    .h(px(22.0))
+                    .px(px(5.5))
+                    .border_l_1()
+                    .border_color(t.border)
+                    .flex()
+                    .items_center()
+                    .text_size(px(10.5))
+                    .text_color(t.text_muted)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(t.card_hover).text_color(t.text_primary))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.open_trigger_editor(cx);
+                    }))
+                    .child("⚙"),
+            );
 
         let mut panel = div()
             .flex_1()
@@ -3802,14 +5724,33 @@ impl MainView {
                             .flex_1()
                             .flex()
                             .items_center()
-                            .gap(px(8.0))
+                            .gap(px(7.0))
                             .min_w_0()
                             .overflow_hidden()
-                            .child(div().flex_shrink_0().child(section_title("WAVEFORM PLOT", t)))
+                            .child(div().flex_shrink_0().child(section_title(tr(lang, "plot.title"), t)))
+                            .when_some(detected_badge, |el, badge| {
+                                el.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px(px(5.5))
+                                        .py(px(1.0))
+                                        .rounded(px(4.0))
+                                        .bg(t.accent_soft)
+                                        .border_1()
+                                        .border_color(t.accent_border)
+                                        .font_family("Consolas")
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(t.accent)
+                                        .child(badge),
+                                )
+                            })
                             .child(
                                 div()
                                     .min_w_0()
                                     .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .truncate()
                                     .font_family("Consolas")
                                     .text_size(px(10.5))
                                     .text_color(if paused { t.warning } else { t.text_muted })
@@ -3823,6 +5764,7 @@ impl MainView {
                             .items_center()
                             .flex_wrap()
                             .gap(px(4.0))
+                            .child(trigger_pill)
                             .children(PlotScaleMode::ALL.into_iter().map(|sm| {
                                 small_button(
                                     format!("plot-scale-{}", sm.label()),
@@ -3855,19 +5797,29 @@ impl MainView {
                             }))
                             .when(has_cursors, |el| {
                                 el.child(
-                                    small_button("plot-clear-cur-btn", "Clear A/B", false, true, t)
-                                        .h(px(22.0))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.plot_cursor_a_t = None;
-                                            this.plot_cursor_b_t = None;
-                                            cx.notify();
-                                        })),
+                                    small_button(
+                                        "plot-clear-cur-btn",
+                                        tr(lang, "plot.clear_ab"),
+                                        false,
+                                        true,
+                                        t,
+                                    )
+                                    .h(px(22.0))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.plot_cursor_a_t = None;
+                                        this.plot_cursor_b_t = None;
+                                        cx.notify();
+                                    })),
                                 )
                             })
                             .child(
                                 small_button(
                                     "plot-pause-btn",
-                                    if paused { "Resume" } else { "Pause" },
+                                    if paused {
+                                        tr(lang, "plot.resume")
+                                    } else {
+                                        tr(lang, "plot.pause")
+                                    },
                                     paused,
                                     true,
                                     t,
@@ -3875,19 +5827,33 @@ impl MainView {
                                 .h(px(24.0))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.plot_store.toggle_paused();
+                                    if !this.plot_store.is_paused() && this.trigger_engine.is_fired() {
+                                        this.trigger_engine.rearm();
+                                        this.plot_trigger_marker = None;
+                                    }
                                     cx.notify();
                                 })),
                             )
                             .child(
-                                small_button("plot-clear-btn", "Clear", false, true, t)
-                                    .h(px(24.0))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.plot_store.clear();
-                                        this.plot_hover_t = None;
-                                        this.plot_cursor_a_t = None;
-                                        this.plot_cursor_b_t = None;
-                                        cx.notify();
-                                    })),
+                                small_button(
+                                    "plot-clear-btn",
+                                    tr(lang, "plot.clear"),
+                                    false,
+                                    true,
+                                    t,
+                                )
+                                .h(px(24.0))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.plot_store.clear();
+                                    this.plot_hover_t = None;
+                                    this.plot_cursor_a_t = None;
+                                    this.plot_cursor_b_t = None;
+                                    this.plot_trigger_marker = None;
+                                    this.detected_format = None;
+                                    this.csv_header_tracker.reset();
+                                    this.trigger_engine.clear();
+                                    cx.notify();
+                                })),
                             )
                             .child(csv_btn),
                     ),
@@ -3980,9 +5946,9 @@ impl MainView {
                                 .text_size(px(12.0))
                                 .text_color(t.text_muted)
                                 .child(if channels.is_empty() {
-                                    "Send or poll numeric data (e.g. MEAS:VOLT:DC?, key:value, JSON, CSV) to plot waveforms."
+                                    tr(lang, "plot.empty_hint")
                                 } else {
-                                    "All channels hidden — click a channel in the legend below to show it."
+                                    tr(lang, "plot.all_hidden")
                                 }),
                         )
                     }),
@@ -4216,7 +6182,11 @@ impl MainView {
                                                 .bg(t.success),
                                         )
                                     })
-                                    .child(if polling { "Stop" } else { "Poll" })
+                                    .child(if polling {
+                                        tr(self.settings.language, "composer.stop")
+                                    } else {
+                                        tr(self.settings.language, "composer.poll")
+                                    })
                             }),
                     )
                     .child(
@@ -4240,7 +6210,7 @@ impl MainView {
                                         this.send_composer_command(cx);
                                     }))
                             })
-                            .child("Send"),
+                            .child(tr(self.settings.language, "composer.send")),
                     )
                     .when(is_visa_connected, |el| {
                         let busy = self.visa_busy;
@@ -4281,12 +6251,24 @@ impl MainView {
                     .flex_wrap()
                     .gap(px(8.0))
                     .child(
+                        // Macro shelf toggle + Quick SCPI presets + Control codes + TX delimiter
                         div()
                             .flex()
                             .items_center()
                             .flex_wrap()
                             .gap(px(4.0))
-                            .child(field_label("Macros:", t))
+                            .child(
+                                small_button(
+                                    "composer-macro-shelf-btn",
+                                    tr(self.settings.language, "macro.show"),
+                                    self.settings.macro_shelf_open,
+                                    true,
+                                    t,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_macro_shelf(cx);
+                                })),
+                            )
                             .children(active_presets.into_iter().enumerate().map(|(idx, preset)| {
                                 let cmd = preset.command.clone();
                                 small_button(
@@ -4626,6 +6608,811 @@ impl MainView {
                     )
                     .into_any_element()
             }
+            ActiveDropdown::Settings => {
+                let lang = self.settings.language;
+                let sendto_reg = self.sendto_registered;
+                let auto_upd = self.settings.auto_check_updates;
+                let snap_dir = default_snapshots_dir().display().to_string();
+
+                div()
+                    .w(px(460.0))
+                    .max_h(px(480.0))
+                    .p(px(14.0))
+                    .rounded(px(10.0))
+                    .bg(t.card_bg)
+                    .border_1()
+                    .border_color(t.border_subtle)
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .pb(px(6.0))
+                            .border_b_1()
+                            .border_color(t.border)
+                            .child(
+                                div()
+                                    .text_size(px(13.5))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(t.text_primary)
+                                    .child(tr(lang, "settings.title")),
+                            )
+                            .child(
+                                small_button("dropdown-close-btn", tr(lang, "trigger.close"), false, true, t)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.active_dropdown = None;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    // SendTo card
+                    .child(
+                        div()
+                            .p(px(10.0))
+                            .rounded(px(7.0))
+                            .bg(t.bg)
+                            .border_1()
+                            .border_color(t.border)
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(t.text_primary)
+                                            .child(tr(lang, "sendto.section_title")),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .px(px(6.0))
+                                            .py(px(1.5))
+                                            .rounded(px(4.0))
+                                            .bg(if sendto_reg { t.success_bg } else { t.card_bg })
+                                            .border_1()
+                                            .border_color(if sendto_reg { t.success } else { t.border })
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(if sendto_reg { t.success } else { t.text_muted })
+                                            .child(if sendto_reg {
+                                                tr(lang, "sendto.status_registered")
+                                            } else {
+                                                tr(lang, "sendto.status_not_registered")
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(t.text_muted)
+                                    .child(tr(lang, "sendto.desc")),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .justify_end()
+                                    .child(
+                                        small_button(
+                                            "settings-sendto-toggle-btn",
+                                            if sendto_reg {
+                                                tr(lang, "sendto.btn_unregister")
+                                            } else {
+                                                tr(lang, "sendto.btn_register")
+                                            },
+                                            !sendto_reg,
+                                            true,
+                                            t,
+                                        )
+                                        .h(px(28.0))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_sendto(cx);
+                                        })),
+                                    ),
+                            ),
+                    )
+                    // Language & Theme rows
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(field_label(tr(lang, "settings.language"), t))
+                            .child(
+                                small_button(
+                                    "settings-lang-btn",
+                                    lang.display_name(),
+                                    true,
+                                    true,
+                                    t,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| this.toggle_language(cx))),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(field_label(tr(lang, "settings.theme"), t))
+                            .child(
+                                small_button(
+                                    "settings-theme-btn",
+                                    self.settings.theme.label(),
+                                    true,
+                                    true,
+                                    t,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| this.toggle_theme(cx))),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(field_label(tr(lang, "settings.auto_update"), t))
+                            .child(
+                                small_button(
+                                    "settings-auto-update-btn",
+                                    if auto_upd { "ON" } else { "OFF" },
+                                    auto_upd,
+                                    true,
+                                    t,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_auto_check_updates(cx);
+                                })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .pt(px(6.0))
+                            .border_t_1()
+                            .border_color(t.border)
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(t.text_muted)
+                                    .child(format!("Snapshots: {snap_dir}")),
+                            ),
+                    )
+                    .into_any_element()
+            }
+            ActiveDropdown::TriggerEditor => {
+                let lang = self.settings.language;
+                let cfg = &self.settings.trigger;
+                let enabled = cfg.enabled;
+                let kind = cfg.kind;
+                let op = cfg.op;
+                let auto_pause = cfg.auto_pause;
+                let fired = self.trigger_engine.is_fired();
+                let last_snap = self.trigger_engine.last_snapshot().cloned();
+
+                div()
+                    .w(px(500.0))
+                    .max_h(px(500.0))
+                    .p(px(14.0))
+                    .rounded(px(10.0))
+                    .bg(t.card_bg)
+                    .border_1()
+                    .border_color(t.border_subtle)
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap(px(9.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .pb(px(5.0))
+                            .border_b_1()
+                            .border_color(t.border)
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(t.text_primary)
+                                    .child(tr(lang, "trigger.title")),
+                            )
+                            .child(
+                                small_button("dropdown-close-btn", tr(lang, "trigger.close"), false, true, t)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.active_dropdown = None;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    // Enable + Kind switch
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                small_button(
+                                    "trig-enable-btn",
+                                    format!(
+                                        "{}: {}",
+                                        tr(lang, "trigger.enable_label"),
+                                        if enabled { "ON" } else { "OFF" }
+                                    ),
+                                    enabled,
+                                    true,
+                                    t,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_trigger_enabled(cx);
+                                })),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(4.0))
+                                    .child(
+                                        small_button(
+                                            "trig-kind-numeric",
+                                            tr(lang, "trigger.mode_numeric"),
+                                            kind == TriggerKind::Numeric,
+                                            true,
+                                            t,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.settings.trigger.kind = TriggerKind::Numeric;
+                                            save_settings(&this.settings);
+                                            cx.notify();
+                                        })),
+                                    )
+                                    .child(
+                                        small_button(
+                                            "trig-kind-string",
+                                            tr(lang, "trigger.mode_string"),
+                                            kind == TriggerKind::StringMatch,
+                                            true,
+                                            t,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.settings.trigger.kind = TriggerKind::StringMatch;
+                                            save_settings(&this.settings);
+                                            cx.notify();
+                                        })),
+                                    ),
+                            ),
+                    )
+                    // Condition fields
+                    .child(if kind == TriggerKind::Numeric {
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(7.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(3.0))
+                                            .child(field_label(tr(lang, "trigger.channel_label"), t))
+                                            .child(self.trigger_channel_input.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(120.0))
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(3.0))
+                                            .child(field_label(tr(lang, "trigger.threshold_label"), t))
+                                            .child(self.trigger_threshold_input.clone()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(field_label(tr(lang, "trigger.operator_label"), t))
+                                    .children(NumericOp::ALL.into_iter().map(|cand| {
+                                        small_button(
+                                            format!("trig-op-{}", cand.symbol()),
+                                            cand.symbol(),
+                                            op == cand,
+                                            true,
+                                            t,
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.settings.trigger.op = cand;
+                                            save_settings(&this.settings);
+                                            cx.notify();
+                                        }))
+                                    })),
+                            )
+                            .into_any_element()
+                    } else {
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(field_label(tr(lang, "trigger.pattern_label"), t))
+                            .child(self.trigger_pattern_input.clone())
+                            .into_any_element()
+                    })
+                    // Quick presets
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap(px(5.0))
+                            .child(field_label(tr(lang, "trigger.presets"), t))
+                            .child(
+                                small_button("trig-preset-temp", "temp > 80", false, true, t)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.settings.trigger.kind = TriggerKind::Numeric;
+                                        this.settings.trigger.channel = "temp".into();
+                                        this.settings.trigger.op = NumericOp::GreaterThan;
+                                        this.settings.trigger.threshold = 80.0;
+                                        this.settings.trigger.enabled = true;
+                                        this.trigger_channel_input
+                                            .update(cx, |i, cx| i.set_text_silent("temp", cx));
+                                        this.trigger_threshold_input
+                                            .update(cx, |i, cx| i.set_text_silent("80", cx));
+                                        this.trigger_engine.rearm();
+                                        save_settings(&this.settings);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                small_button("trig-preset-volt", "volt < 3.0", false, true, t)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.settings.trigger.kind = TriggerKind::Numeric;
+                                        this.settings.trigger.channel = "volt".into();
+                                        this.settings.trigger.op = NumericOp::LessThan;
+                                        this.settings.trigger.threshold = 3.0;
+                                        this.settings.trigger.enabled = true;
+                                        this.trigger_channel_input
+                                            .update(cx, |i, cx| i.set_text_silent("volt", cx));
+                                        this.trigger_threshold_input
+                                            .update(cx, |i, cx| i.set_text_silent("3.0", cx));
+                                        this.trigger_engine.rearm();
+                                        save_settings(&this.settings);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                small_button("trig-preset-err", "ERROR|FAULT", false, true, t)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.settings.trigger.kind = TriggerKind::StringMatch;
+                                        this.settings.trigger.pattern = "ERROR|FAULT".into();
+                                        this.settings.trigger.enabled = true;
+                                        this.trigger_pattern_input.update(cx, |i, cx| {
+                                            i.set_text_silent("ERROR|FAULT", cx)
+                                        });
+                                        this.trigger_engine.rearm();
+                                        save_settings(&this.settings);
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    // Auto-pause + explanation
+                    .child(
+                        small_button(
+                            "trig-autopause-btn",
+                            format!(
+                                "{} {}",
+                                if auto_pause { "[x]" } else { "[ ]" },
+                                tr(lang, "trigger.auto_pause")
+                            ),
+                            auto_pause,
+                            true,
+                            t,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.settings.trigger.auto_pause = !this.settings.trigger.auto_pause;
+                            save_settings(&this.settings);
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(t.text_muted)
+                            .child(tr(lang, "trigger.window_note")),
+                    )
+                    .when_some(last_snap, |el, snap| {
+                        el.child(
+                            div()
+                                .p(px(7.0))
+                                .rounded(px(5.0))
+                                .bg(t.bg)
+                                .border_1()
+                                .border_color(t.border)
+                                .font_family("Consolas")
+                                .text_size(px(10.5))
+                                .text_color(t.text_secondary)
+                                .child(format!(
+                                    "{} {}",
+                                    tr(lang, "trigger.last_saved"),
+                                    snap.csv_path.display()
+                                )),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(6.0))
+                            .when(fired, |el| {
+                                el.child(
+                                    small_button(
+                                        "trig-rearm-btn",
+                                        tr(lang, "trigger.rearm_resume"),
+                                        true,
+                                        true,
+                                        t,
+                                    )
+                                    .h(px(28.0))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.rearm_trigger_and_resume(cx);
+                                        this.active_dropdown = None;
+                                        cx.notify();
+                                    })),
+                                )
+                            })
+                            .child(
+                                small_button("trig-apply-btn", tr(lang, "trigger.apply"), true, true, t)
+                                    .h(px(28.0))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.apply_trigger_inputs(true, cx);
+                                    })),
+                            ),
+                    )
+                    .into_any_element()
+            }
+            ActiveDropdown::MacroEditor => {
+                let lang = self.settings.language;
+                let macros = self.settings.active_macros();
+                let editing = self.macro_edit_id.is_some();
+                let cur_fmt = self.macro_edit_format;
+                let cur_delim = self.macro_edit_delim;
+                let cur_rep = self.macro_edit_repeat_ms;
+
+                div()
+                    .w(px(540.0))
+                    .max_h(px(510.0))
+                    .p(px(14.0))
+                    .rounded(px(10.0))
+                    .bg(t.card_bg)
+                    .border_1()
+                    .border_color(t.border_subtle)
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .pb(px(4.0))
+                            .border_b_1()
+                            .border_color(t.border)
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(t.text_primary)
+                                    .child(tr(lang, "macro.modal_title")),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .child(
+                                        small_button(
+                                            "macro-reset-btn",
+                                            tr(lang, "macro.reset"),
+                                            false,
+                                            true,
+                                            t,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.reset_macros_to_default(cx);
+                                        })),
+                                    )
+                                    .child(
+                                        small_button(
+                                            "dropdown-close-btn",
+                                            tr(lang, "trigger.close"),
+                                            false,
+                                            true,
+                                            t,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.active_dropdown = None;
+                                            cx.notify();
+                                        })),
+                                    ),
+                            ),
+                    )
+                    // Editor form
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .p(px(8.0))
+                            .rounded(px(6.0))
+                            .bg(t.bg)
+                            .border_1()
+                            .border_color(t.border)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(div().w(px(140.0)).child(self.macro_name_input.clone()))
+                                    .child(div().flex_1().min_w_0().child(self.macro_payload_input.clone()))
+                                    .child(
+                                        small_button(
+                                            "macro-save-btn",
+                                            if editing {
+                                                tr(lang, "macro.update")
+                                            } else {
+                                                tr(lang, "macro.add")
+                                            },
+                                            true,
+                                            true,
+                                            t,
+                                        )
+                                        .h(px(28.0))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.save_macro_editor(cx);
+                                        })),
+                                    )
+                                    .when(editing, |el| {
+                                        el.child(
+                                            small_button(
+                                                "macro-cancel-edit-btn",
+                                                tr(lang, "macro.cancel_edit"),
+                                                false,
+                                                true,
+                                                t,
+                                            )
+                                            .h(px(28.0))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.macro_edit_id = None;
+                                                this.macro_name_input
+                                                    .update(cx, |i, cx| i.set_text_silent("", cx));
+                                                this.macro_payload_input
+                                                    .update(cx, |i, cx| i.set_text_silent("", cx));
+                                                cx.notify();
+                                            })),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .child(field_label(tr(lang, "macro.format"), t))
+                                            .children(MacroPayloadFormat::ALL.into_iter().map(|fmt| {
+                                                small_button(
+                                                    format!("macro-fmt-{}", fmt.label()),
+                                                    fmt.label(),
+                                                    cur_fmt == fmt,
+                                                    true,
+                                                    t,
+                                                )
+                                                .h(px(22.0))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.macro_edit_format = fmt;
+                                                    let ph = if fmt == MacroPayloadFormat::Hex {
+                                                        this.t("macro.payload_hex_ph")
+                                                    } else {
+                                                        this.t("macro.payload_ascii_ph")
+                                                    };
+                                                    this.macro_payload_input
+                                                        .update(cx, |i, cx| i.set_placeholder(ph, cx));
+                                                    cx.notify();
+                                                }))
+                                            })),
+                                    )
+                                    .when(cur_fmt == MacroPayloadFormat::Ascii, |el| {
+                                        el.child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(4.0))
+                                                .child(field_label(tr(lang, "macro.delimiter"), t))
+                                                .children(TxDelimiter::ALL.into_iter().map(|d| {
+                                                    small_button(
+                                                        format!("macro-delim-{}", d.label()),
+                                                        d.label(),
+                                                        cur_delim == d,
+                                                        true,
+                                                        t,
+                                                    )
+                                                    .h(px(22.0))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.macro_edit_delim = d;
+                                                        cx.notify();
+                                                    }))
+                                                })),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .child(field_label(tr(lang, "macro.repeat"), t))
+                                            .children(MACRO_REPEAT_OPTIONS_MS.into_iter().map(|ms| {
+                                                let lbl = if ms >= 1000 && ms % 1000 == 0 {
+                                                    format!("{}s", ms / 1000)
+                                                } else {
+                                                    format!("{ms}ms")
+                                                };
+                                                small_button(
+                                                    format!("macro-rep-{ms}"),
+                                                    lbl,
+                                                    cur_rep == ms,
+                                                    true,
+                                                    t,
+                                                )
+                                                .h(px(22.0))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.macro_edit_repeat_ms = ms;
+                                                    cx.notify();
+                                                }))
+                                            })),
+                                    ),
+                            ),
+                    )
+                    // Macro list
+                    .child(if macros.is_empty() {
+                        div()
+                            .py(px(14.0))
+                            .text_size(px(12.0))
+                            .text_color(t.text_muted)
+                            .child(tr(lang, "macro.empty"))
+                            .into_any_element()
+                    } else {
+                        div()
+                            .id("macros-editor-scroll")
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .overflow_y_scroll()
+                            .children(macros.into_iter().map(|item| {
+                                let id = item.id;
+                                let item_for_edit = item.clone();
+                                let badge = item.format_badge();
+                                let rep = item.repeat_label();
+                                div()
+                                    .px(px(8.0))
+                                    .py(px(5.0))
+                                    .rounded(px(5.0))
+                                    .bg(if self.macro_edit_id == Some(id) {
+                                        t.accent_soft
+                                    } else {
+                                        t.bg
+                                    })
+                                    .border_1()
+                                    .border_color(if self.macro_edit_id == Some(id) {
+                                        t.accent
+                                    } else {
+                                        t.border
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .text_size(px(11.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(t.text_primary)
+                                                    .child(item.name),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .px(px(4.0))
+                                                    .py(px(1.0))
+                                                    .rounded(px(3.0))
+                                                    .bg(t.card_bg)
+                                                    .font_family("Consolas")
+                                                    .text_size(px(9.5))
+                                                    .text_color(t.accent)
+                                                    .child(format!("{badge} · {rep}")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .font_family("Consolas")
+                                                    .text_size(px(11.0))
+                                                    .text_color(t.text_secondary)
+                                                    .child(item.payload),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .child(
+                                                small_button(
+                                                    format!("macro-row-edit-{id}"),
+                                                    tr(lang, "macro.edit"),
+                                                    false,
+                                                    true,
+                                                    t,
+                                                )
+                                                .h(px(22.0))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.start_edit_macro(&item_for_edit, cx);
+                                                })),
+                                            )
+                                            .child(
+                                                small_button(
+                                                    format!("macro-row-del-{id}"),
+                                                    tr(lang, "macro.delete"),
+                                                    false,
+                                                    true,
+                                                    t,
+                                                )
+                                                .h(px(22.0))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.delete_macro_item(id, cx);
+                                                })),
+                                            ),
+                                    )
+                            }))
+                            .into_any_element()
+                    })
+                    .into_any_element()
+            }
             ActiveDropdown::SerialPort
             | ActiveDropdown::SerialBaud
             | ActiveDropdown::VisaResource
@@ -4661,7 +7448,11 @@ impl MainView {
                             })
                             .collect(),
                     ),
-                    ActiveDropdown::Profiles | ActiveDropdown::PresetEditor => unreachable!(),
+                    ActiveDropdown::Profiles
+                    | ActiveDropdown::PresetEditor
+                    | ActiveDropdown::Settings
+                    | ActiveDropdown::TriggerEditor
+                    | ActiveDropdown::MacroEditor => unreachable!(),
                 };
 
                 div()
@@ -4747,7 +7538,10 @@ impl MainView {
                                                 }
                                             }
                                             ActiveDropdown::Profiles
-                                            | ActiveDropdown::PresetEditor => {}
+                                            | ActiveDropdown::PresetEditor
+                                            | ActiveDropdown::Settings
+                                            | ActiveDropdown::TriggerEditor
+                                            | ActiveDropdown::MacroEditor => {}
                                         }
                                         save_settings(&this.settings);
                                         this.active_dropdown = None;
@@ -4786,6 +7580,7 @@ impl MainView {
             return None;
         }
         let t = self.theme;
+        let lang = self.settings.language;
         let auto_on = self.settings.auto_check_updates;
         let in_progress = self.is_update_in_progress();
         let state = self.update_state.clone();
@@ -5314,7 +8109,7 @@ impl MainView {
                                                 .text_size(px(14.0))
                                                 .font_weight(FontWeight::BOLD)
                                                 .text_color(t.text_primary)
-                                                .child("Check for Updates"),
+                                                .child(tr(lang, "update.title")),
                                         )
                                         .child(
                                             div()
@@ -5367,7 +8162,7 @@ impl MainView {
                                     div()
                                         .text_size(px(11.5))
                                         .text_color(t.text_secondary)
-                                        .child("Check automatically on startup (daily)"),
+                                        .child(tr(lang, "settings.auto_update")),
                                 )
                                 .child(
                                     div()
@@ -5421,8 +8216,47 @@ impl Render for SimpleTooltip {
 impl Render for MainView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
+        let lang = self.settings.language;
         let split_bounds_cell = self.split_container_bounds.clone();
         let split_ratio = self.settings.split_ratio.clamp(0.2, 0.8);
+
+        let palette_items = if self.palette.open {
+            self.build_palette_items()
+        } else {
+            Vec::new()
+        };
+        let palette_overlay = render_command_palette(
+            &self.palette,
+            &palette_items,
+            t,
+            PaletteLabels {
+                empty_message: tr(lang, "palette.empty").into(),
+                hint_navigate: tr(lang, "palette.hint_navigate").into(),
+                hint_run: tr(lang, "palette.hint_run").into(),
+                hint_close: tr(lang, "palette.hint_close").into(),
+            },
+            |this: &mut Self, window, cx| this.close_command_palette(window, cx),
+            |this: &mut Self, _: &PaletteSelectPrev, _, cx| {
+                let len = this.filtered_palette_len(cx);
+                this.palette.move_selection(-1, len);
+                cx.notify();
+            },
+            |this: &mut Self, _: &PaletteSelectNext, _, cx| {
+                let len = this.filtered_palette_len(cx);
+                this.palette.move_selection(1, len);
+                cx.notify();
+            },
+            |this: &mut Self, idx, cx| {
+                if this.palette.selected_index != idx {
+                    this.palette.selected_index = idx;
+                    cx.notify();
+                }
+            },
+            |this: &mut Self, action, window, cx| {
+                this.execute_palette_action(action, window, cx);
+            },
+            cx,
+        );
 
         div()
             .key_context("WbMainView")
@@ -5436,6 +8270,11 @@ impl Render for MainView {
             .on_action(cx.listener(Self::on_pane_split))
             .on_action(cx.listener(Self::on_toggle_connect))
             .on_action(cx.listener(Self::on_toggle_plot_pause))
+            .on_action(cx.listener(Self::on_toggle_command_palette))
+            .on_action(cx.listener(Self::on_import_file))
+            .on_action(cx.listener(Self::on_toggle_demo_stream))
+            .on_action(cx.listener(Self::on_toggle_trigger))
+            .on_action(cx.listener(Self::on_toggle_macro_shelf))
             .on_action(cx.listener(Self::on_dismiss_overlay))
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
                 if this.plot_hover_t.is_some()
@@ -5476,6 +8315,7 @@ impl Render for MainView {
             .flex()
             .flex_col()
             .child(self.render_top_bar(cx))
+            .children(self.render_toast_banner(cx))
             .child(
                 div()
                     .flex_1()
@@ -5493,6 +8333,8 @@ impl Render for MainView {
                             .flex()
                             .flex_col()
                             .child(self.render_composer(cx))
+                            .children(self.render_macro_shelf(cx))
+                            .children(self.render_onboarding_card(cx))
                             .when(self.pane_mode != DisplayPaneMode::Plot, |el| {
                                 el.child(self.render_log_toolbar(cx))
                             })
@@ -5563,6 +8405,7 @@ impl Render for MainView {
             )
             .children(self.render_dropdown_overlay(cx))
             .children(self.render_update_modal(cx))
+            .children(palette_overlay)
     }
 }
 

@@ -5,6 +5,10 @@ pub mod store;
 use serde::{Deserialize, Serialize};
 
 pub use csv_logger::CsvLogger;
+pub use parser::{
+    CsvHeaderTracker, DetectedFormat, import_log_or_csv_file, parse_telemetry_line,
+};
+#[cfg(test)]
 pub use parser::parse_numeric_line;
 pub use store::{MAX_PLOT_CHANNELS, PlotStore};
 

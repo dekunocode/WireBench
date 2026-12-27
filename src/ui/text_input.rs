@@ -125,13 +125,17 @@ impl TextInput {
     }
 
     pub fn set_text(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.set_text_silent(text, cx);
+        cx.emit(TextInputEvent::Changed);
+    }
+
+    pub fn set_text_silent(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
         self.content = text.into();
         let len = self.content.len();
         self.selected_range = len..len;
         self.selection_reversed = false;
         self.marked_range = None;
         self.scroll_offset_x = px(0.0);
-        cx.emit(TextInputEvent::Changed);
         cx.notify();
     }
 
@@ -385,10 +389,16 @@ impl TextInput {
     }
 
     fn submit(&mut self, _: &Submit, _: &mut Window, cx: &mut Context<Self>) {
+        if self.marked_range.is_some() {
+            return;
+        }
         cx.emit(TextInputEvent::Submit);
     }
 
     fn escape(&mut self, _: &Escape, _: &mut Window, cx: &mut Context<Self>) {
+        if self.marked_range.is_some() {
+            return;
+        }
         cx.emit(TextInputEvent::Escape);
     }
 

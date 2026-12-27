@@ -3,6 +3,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::i18n::Language;
+use crate::macros::{MacroItem, default_macros, sanitize_macros};
 use crate::plot::{
     DEFAULT_POLL_INTERVAL_MS, POLL_INTERVAL_OPTIONS_MS, PlotScaleMode, PlotTimeWindow,
 };
@@ -11,6 +13,7 @@ use crate::transport::CommMode;
 use crate::transport::serial::{
     DATA_BITS_OPTIONS, SerialFlowControl, SerialParity, SerialStopBits,
 };
+use crate::trigger::TriggerConfig;
 use crate::ui::theme::ThemeMode;
 
 pub const MIN_WINDOW_WIDTH: f32 = 960.0;
@@ -154,6 +157,7 @@ pub struct StoredWindowBounds {
 pub struct AppSettings {
     pub mode: CommMode,
     pub theme: ThemeMode,
+    pub language: Language,
 
     // Serial
     pub serial_port: String,
@@ -197,6 +201,11 @@ pub struct AppSettings {
     pub profiles: Vec<ConnectionProfile>,
     pub active_profile: Option<String>,
 
+    // Protocol Trigger & Macro Shelf (v0.4.0)
+    pub trigger: TriggerConfig,
+    pub macros: Option<Vec<MacroItem>>,
+    pub macro_shelf_open: bool,
+
     // Window
     pub window_bounds: Option<StoredWindowBounds>,
 
@@ -212,6 +221,13 @@ impl AppSettings {
             None => default_presets_for_mode(self.mode),
         }
     }
+
+    pub fn active_macros(&self) -> Vec<MacroItem> {
+        match &self.macros {
+            Some(list) => list.clone(),
+            None => default_macros(),
+        }
+    }
 }
 
 impl Default for AppSettings {
@@ -219,6 +235,7 @@ impl Default for AppSettings {
         Self {
             mode: CommMode::Serial,
             theme: ThemeMode::Dark,
+            language: Language::Ja,
             serial_port: String::new(),
             serial_baud_rate: 115_200,
             serial_parity: SerialParity::None,
@@ -249,6 +266,9 @@ impl Default for AppSettings {
             custom_presets: None,
             profiles: Vec::new(),
             active_profile: None,
+            trigger: TriggerConfig::default(),
+            macros: None,
+            macro_shelf_open: true,
             window_bounds: None,
             auto_check_updates: true,
             last_update_check_epoch: 0,
@@ -267,8 +287,13 @@ pub fn load_settings_from(path: &Path) -> AppSettings {
     let Ok(raw) = fs::read_to_string(path) else {
         return AppSettings::default();
     };
-    let mut settings: AppSettings = serde_json::from_str(&raw).unwrap_or_default();
+    let clean_raw = raw.strip_prefix('\u{FEFF}').unwrap_or(&raw);
+    let mut settings: AppSettings = serde_json::from_str(clean_raw).unwrap_or_default();
     let defaults = AppSettings::default();
+    settings.trigger = settings.trigger.sanitized();
+    if let Some(ref mut macros) = settings.macros {
+        sanitize_macros(macros);
+    }
     if settings.serial_baud_rate == 0 {
         settings.serial_baud_rate = defaults.serial_baud_rate;
     }
@@ -390,12 +415,16 @@ mod tests {
         let loaded = load_settings_from(&path);
         assert_eq!(loaded, s);
 
-        // Backward compatibility: legacy JSON without update fields uses defaults.
-        let legacy_json = r#"{"tcp_host":"10.0.0.5","theme":"light"}"#;
+        // Backward compatibility: legacy JSON (including UTF-8 BOM) without v0.4.0 fields uses defaults.
+        let legacy_json = "\u{FEFF}{\"tcp_host\":\"10.0.0.5\",\"theme\":\"light\"}";
         fs::write(&path, legacy_json).unwrap();
         let legacy = load_settings_from(&path);
         assert_eq!(legacy.tcp_host, "10.0.0.5");
         assert_eq!(legacy.theme, ThemeMode::Light);
+        assert_eq!(legacy.language, Language::Ja);
+        assert!(!legacy.trigger.enabled);
+        assert!(legacy.macro_shelf_open);
+        assert!(!legacy.active_macros().is_empty());
         assert!(legacy.auto_check_updates);
         assert_eq!(legacy.last_update_check_epoch, 0);
         let _ = fs::remove_dir_all(&dir);

@@ -105,6 +105,10 @@ impl PlotStore {
         self.paused
     }
 
+    pub fn set_paused(&mut self, paused: bool) {
+        self.paused = paused;
+    }
+
     pub fn toggle_paused(&mut self) -> bool {
         self.paused = !self.paused;
         self.paused

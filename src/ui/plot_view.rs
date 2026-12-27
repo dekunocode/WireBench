@@ -26,6 +26,7 @@ pub struct PlotCanvasData {
     hover_t: Option<f64>,
     cursor_a_t: Option<f64>,
     cursor_b_t: Option<f64>,
+    trigger_marker: Option<(f64, String)>,
     theme: Theme,
     bounds_out: Rc<Cell<Option<Bounds<Pixels>>>>,
 }
@@ -39,6 +40,7 @@ impl PlotCanvasData {
         hover_t: Option<f64>,
         cursor_a_t: Option<f64>,
         cursor_b_t: Option<f64>,
+        trigger_marker: Option<(f64, String)>,
         theme: Theme,
         bounds_out: Rc<Cell<Option<Bounds<Pixels>>>>,
     ) -> Self {
@@ -89,6 +91,7 @@ impl PlotCanvasData {
             hover_t,
             cursor_a_t,
             cursor_b_t,
+            trigger_marker,
             theme,
             bounds_out,
         }
@@ -437,6 +440,52 @@ fn paint_waveform_chart(
             if let Some((lx, ly)) = last_screen {
                 paint_marker_dot(lx, ly, trace.color, window);
             }
+        }
+
+        // Paint Trigger fired vertical marker & badge
+        if let Some((trig_t, ref trig_label)) = data.trigger_marker
+            && trig_t >= x_min
+            && trig_t <= x_max
+        {
+            let sx = time_to_screen_x(trig_t).round();
+            window.paint_quad(fill(
+                Bounds::new(point(px(sx), px(plot_y)), size(px(2.0), px(plot_h))),
+                t.danger,
+            ));
+            let badge_text = format!("TRIG: {}", truncate_plot_label(trig_label, 24));
+            let run = TextRun {
+                len: badge_text.len(),
+                font: mono_font.clone(),
+                color: t.accent_text,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let shaped = window.text_system().shape_line(
+                SharedString::from(badge_text),
+                px(10.0),
+                &[run],
+                None,
+            );
+            let bw = f32::from(shaped.width) + 10.0;
+            let bx = if sx + 4.0 + bw <= plot_x + plot_w {
+                sx + 4.0
+            } else {
+                (sx - 4.0 - bw).max(plot_x + 2.0)
+            };
+            let by = plot_y + 4.0;
+            window.paint_quad(fill(
+                Bounds::new(point(px(bx), px(by)), size(px(bw), px(16.0))),
+                t.danger,
+            ));
+            let _ = shaped.paint(
+                point(px(bx + 5.0), px(by + 2.0)),
+                px(12.0),
+                TextAlign::Left,
+                None,
+                window,
+                cx,
+            );
         }
 
         // Paint Cursor A & Cursor B lines (move tags to bottom when delta badge occupies top-left)

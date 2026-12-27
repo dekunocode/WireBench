@@ -35,10 +35,12 @@ impl ThemeMode {
 
 #[derive(Debug, Clone, Copy)]
 pub struct Theme {
+    pub is_dark: bool,
     pub bg: Hsla,
     pub bar_bg: Hsla,
     pub panel_bg: Hsla,
     pub card_bg: Hsla,
+    pub card_selected_bg: Hsla,
     pub card_elevated: Hsla,
     pub card_hover: Hsla,
     pub log_bg: Hsla,
@@ -49,6 +51,7 @@ pub struct Theme {
     pub accent: Hsla,
     pub accent_hover: Hsla,
     pub accent_soft: Hsla,
+    pub accent_border: Hsla,
     pub accent_text: Hsla,
     pub text_primary: Hsla,
     pub text_secondary: Hsla,
@@ -76,10 +79,12 @@ pub struct Theme {
 impl Theme {
     pub fn dark() -> Self {
         Self {
+            is_dark: true,
             bg: rgb(0x131518).into(),
             bar_bg: rgb(0x181b20).into(),
             panel_bg: rgb(0x1a1d23).into(),
             card_bg: rgb(0x20242c).into(),
+            card_selected_bg: rgba(0x38bdf822).into(),
             card_elevated: rgb(0x272c36).into(),
             card_hover: rgb(0x2d3340).into(),
             log_bg: rgb(0x0f1115).into(),
@@ -90,6 +95,7 @@ impl Theme {
             accent: rgb(0x38bdf8).into(),
             accent_hover: rgb(0x56ccf2).into(),
             accent_soft: rgba(0x38bdf826).into(),
+            accent_border: rgba(0x38bdf888).into(),
             accent_text: rgb(0x08131d).into(),
             text_primary: rgb(0xf1f5f9).into(),
             text_secondary: rgb(0xcbd5e1).into(),
@@ -126,10 +132,12 @@ impl Theme {
 
     pub fn light() -> Self {
         Self {
+            is_dark: false,
             bg: rgb(0xf1f5f9).into(),
             bar_bg: rgb(0xe2e8f0).into(),
             panel_bg: rgb(0xf8fafc).into(),
             card_bg: rgb(0xffffff).into(),
+            card_selected_bg: rgba(0x0284c71a).into(),
             card_elevated: rgb(0xf1f5f9).into(),
             card_hover: rgb(0xe2e8f0).into(),
             log_bg: rgb(0xffffff).into(),
@@ -140,6 +148,7 @@ impl Theme {
             accent: rgb(0x0284c7).into(),
             accent_hover: rgb(0x0369a1).into(),
             accent_soft: rgba(0x0284c71f).into(),
+            accent_border: rgba(0x0284c770).into(),
             accent_text: rgb(0xffffff).into(),
             text_primary: rgb(0x0f172a).into(),
             text_secondary: rgb(0x334155).into(),
